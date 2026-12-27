@@ -3,3 +3,78 @@
 .mobile-break{display:none}@media(max-width:760px){.mobile-break{display:block}}
 
 .invite-code{font:600 24px/1.5 ui-monospace,monospace;letter-spacing:4px;text-align:center;color:var(--green)}summary{cursor:pointer;font-weight:600}code{font-family:ui-monospace,monospace;overflow-wrap:anywhere}.member-card .toolbar{align-items:center}
+
+/* Management activity feed */
+.audit-page { max-width: 920px; margin: 0 auto; }
+.audit-heading { margin: 22px 0 26px; }
+.audit-heading .eyebrow { letter-spacing: 2px; margin-bottom: 8px; font-size: 11px; }
+.audit-heading h2 { font-family: Georgia, "Songti SC", serif; font-size: 30px; font-weight: 600; }
+.audit-heading p { margin: 8px 0 0; font-size: 13px; }
+.audit-refresh { white-space: nowrap; border: 1px solid var(--line); background: transparent; }
+.audit-summary { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid #dfe4d7; background: linear-gradient(110deg, #e9eee1, #f1f3e9); border-radius: 18px; padding: 24px 10px; }
+.audit-summary > div { padding: 0 24px; border-right: 1px solid #d7dece; }
+.audit-summary > div:last-child { border: 0; }
+.audit-summary span { display: block; font-size: 12px; color: #64725d; }
+.audit-summary strong { display: block; font-size: 34px; font-weight: 600; color: #354f37; font-variant-numeric: tabular-nums; line-height: 1.6; }
+.audit-summary strong small { font-size: 12px; font-weight: 400; color: #64725d; }
+.audit-summary p { margin: 0; color: #76816d; font-size: 11px; }
+.audit-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 26px 0 30px; }
+.audit-filters button { display: flex; align-items: center; gap: 8px; color: #757b6d; background: transparent; font-size: 13px; padding: 8px 14px; border: 1px solid transparent; border-radius: 10px; }
+.audit-filters button span { font-size: 11px; padding: 0 5px; background: #eaece2; border-radius: 5px; min-width: 19px; text-align: center; }
+.audit-filters button.selected { background: #fffefb; color: var(--green); border-color: #d6dece; box-shadow: 0 2px 4px #293b2c04; font-weight: 600; }
+.audit-filters button.selected span { background: #e6eddf; }
+.audit-day { margin-bottom: 30px; }
+.audit-day-heading { display: flex; align-items: baseline; gap: 13px; margin-bottom: 18px; }
+.audit-day-heading h3 { font-size: 15px; margin: 0; }
+.audit-day-heading > span { color: #8a8d81; font-size: 11px; }
+.audit-timeline { position: relative; }
+.audit-timeline::before { content: ""; position: absolute; top: 20px; bottom: 28px; left: 20px; width: 1px; background: #dee3d7; }
+.audit-event { --event-ink: #52704e; --event-bg: #e9eedf; position: relative; display: grid; grid-template-columns: 42px minmax(0, 1fr); gap: 18px; margin-bottom: 14px; }
+.audit-orders { --event-ink: #557484; --event-bg: #e6eef0; }
+.audit-points { --event-ink: #a17a35; --event-bg: #f3ecd9; }
+.audit-invites { --event-ink: #876d91; --event-bg: #eee7f0; }
+.audit-marker { width: 42px; height: 42px; margin-top: 16px; background: var(--event-bg); color: var(--event-ink); border-radius: 50%; display: grid; place-items: center; border: 5px solid var(--paper); z-index: 1; }
+.audit-marker svg { width: 19px; height: 19px; }
+.audit-event-card { padding: 18px 22px; background: #fffefb; border: 1px solid var(--line); border-radius: 15px; }
+.audit-event-meta { display: flex; align-items: center; justify-content: space-between; color: #868a7d; font-size: 11px; gap: 12px; }
+.audit-person { display: flex; align-items: center; gap: 7px; }
+.audit-person-dot { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: #eeeee5; color: #68765b; font-size: 10px; flex-shrink: 0; }
+.audit-event-meta time { font-variant-numeric: tabular-nums; }
+.audit-event-main { display: flex; justify-content: space-between; align-items: center; gap: 15px; margin-top: 10px; }
+.audit-event-main h3 { font-size: 15px; font-weight: 600; line-height: 1.6; margin: 0; overflow-wrap: anywhere; }
+.audit-type { border-radius: 6px; padding: 3px 8px; background: var(--event-bg); color: var(--event-ink); font-size: 10px; flex-shrink: 0; }
+.audit-amount { font-size: 23px; color: #52704e; font-weight: 650; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.audit-amount.negative { color: #b2704d; }
+.audit-amount small { margin-left: 5px; font-size: 10px; font-weight: 400; color: #8b8c7e; }
+.audit-description { font-size: 12px; margin: 7px 0 0; color: #878a7c; overflow-wrap: anywhere; white-space: pre-line; }
+.audit-reference { display: inline-block; margin-top: 12px; font-size: 11px; padding: 3px 8px; border-radius: 5px; background: #f4f4ed; color: #7a8071; overflow-wrap: anywhere; max-width: 100%; }
+.audit-footnote { text-align: center; font-size: 11px; color: #999c8e; margin-top: 30px; }
+.audit-empty { border: 1px dashed #d9ddce; border-radius: 18px; padding: 55px 22px; text-align: center; }
+.audit-empty > svg { width: 34px; height: 34px; color: #849578; margin-bottom: 12px; }
+.audit-empty h3 { font-size: 16px; }
+.audit-empty p { font-size: 12px; }
+@media (max-width: 760px) {
+  .audit-heading { margin: 15px 0 22px; align-items: flex-start; gap: 10px; }
+  .audit-heading h2 { font-size: 27px; }
+  .audit-heading p { max-width: 225px; font-size: 12px; }
+  .audit-refresh { padding: 7px 9px; font-size: 11px; margin-top: 25px; }
+  .audit-summary { padding: 17px 0; border-radius: 14px; }
+  .audit-summary > div { padding: 0 13px; }
+  .audit-summary strong { font-size: 27px; }
+  .audit-summary p { display: none; }
+  .audit-filters { gap: 5px; margin: 20px 0 24px; }
+  .audit-filters button { gap: 5px; padding: 7px 9px; font-size: 12px; }
+  .audit-filters button span { font-size: 10px; }
+  .audit-day-heading { gap: 10px; }
+  .audit-day-heading > span { font-size: 10px; }
+  .audit-event { grid-template-columns: 32px minmax(0, 1fr); gap: 8px; }
+  .audit-marker { width: 32px; height: 32px; border-width: 3px; margin-top: 17px; }
+  .audit-marker svg { width: 16px; height: 16px; }
+  .audit-timeline::before { left: 15px; }
+  .audit-event-card { padding: 14px; border-radius: 13px; }
+  .audit-event-main { align-items: flex-start; gap: 8px; }
+  .audit-event-main h3 { font-size: 14px; }
+  .audit-type { font-size: 9px; padding: 3px 6px; }
+  .audit-amount { font-size: 20px; }
+  .audit-description { font-size: 11px; }
+}
