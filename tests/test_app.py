@@ -70,7 +70,7 @@ def test_order_idempotency_snapshots_cancel(app):
     assert balance(c) == 80
     assert c.get('/api/dishes').json[0]['stock'] == 2
     assert len(c.get('/api/ledger').json) == 2
-    assert post(chef, '/admin/dishes', {**dish, 'id': did, 'price': 35, 'name': '新名字', 'stock': 2, 'active': 0}).status_code == 200
+    assert post(chef, '/admin/dishes', {**dish, 'id': did, 'version': chef.get('/api/dishes?all=1').json[0]['version'], 'price': 35, 'name': '新名字', 'stock': 2, 'active': 0}).status_code == 200
     order = c.get('/api/orders').json[0]
     assert order['items'][0]['name'] == '番茄炒蛋'
     assert order['items'][0]['price'] == 20
@@ -281,7 +281,7 @@ def test_dish_categories_save_filter_and_cross_category_order(app):
     assert len(member.get('/api/orders').json[0]['items']) == 5
     for dish in member.get('/api/dishes').json:
         assert dish['stock'] == 1
-    assert post(chef, '/admin/dishes', {'id': ids[0], 'name': '改到大餐', 'price': 15, 'stock': 1, 'active': 1, 'category': '大餐'}).status_code == 200
+    assert post(chef, '/admin/dishes', {'id': ids[0], 'version': next(d['version'] for d in chef.get('/api/dishes?all=1').json if d['id']==ids[0]), 'name': '改到大餐', 'price': 15, 'stock': 1, 'active': 1, 'category': '大餐'}).status_code == 200
     assert len(member.get('/api/dishes', query_string={'category': '荤菜'}).json) == 0
     assert len(member.get('/api/dishes', query_string={'category': '大餐'}).json) == 2
     assert member.get('/api/orders').json[0]['items'][0]['name'] == '荤菜菜品'
@@ -293,7 +293,7 @@ def test_old_clients_preserve_category(app):
     payload = {'name': '火锅', 'price': 40, 'stock': 2, 'active': 1, 'category': '大餐'}
     did = post(chef, '/admin/dishes', payload).json['id']
     old_payload = {k: v for k, v in payload.items() if k != 'category'}
-    assert post(chef, '/admin/dishes', {**old_payload, 'id': did, 'price': 45}).status_code == 200
+    assert post(chef, '/admin/dishes', {**old_payload, 'id': did, 'version': chef.get('/api/dishes').json[0]['version'], 'price': 45}).status_code == 200
     assert chef.get('/api/dishes').json[0]['category'] == '大餐'
     legacy = post(chef, '/admin/dishes', old_payload)
     assert legacy.status_code == 200
@@ -317,7 +317,7 @@ def test_category_migration_preserves_legacy_data_and_is_repeatable(tmp_path):
     config = {'TESTING': True, 'DATA_DIR': str(directory), 'DATABASE': str(path)}
     create_app(config)
     with sqlite3.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 3
         assert db.execute('SELECT name,price,stock,category FROM dishes WHERE id=7').fetchone() == ('拿手菜', 27, 12, '未分类')
         assert db.execute('SELECT category FROM dishes WHERE id=8').fetchone()[0] == '荤菜'
         assert db.execute('SELECT balance,password FROM users WHERE id=1').fetchone() == (73, 'stored-hash')

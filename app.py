@@ -109,6 +109,11 @@ def create_app(config=None):
                 for statement in BILLING_SCHEMA:
                     conn.execute(statement)
                 conn.execute('PRAGMA user_version=2')
+            if conn.execute('PRAGMA user_version').fetchone()[0] < 3:
+                columns = {row['name'] for row in conn.execute('PRAGMA table_info(dishes)')}
+                if 'version' not in columns:
+                    conn.execute('ALTER TABLE dishes ADD COLUMN version INTEGER NOT NULL DEFAULT 0')
+                conn.execute('PRAGMA user_version=3')
             conn.commit()
         except Exception:
             conn.rollback()
@@ -214,11 +219,12 @@ def create_app(config=None):
             attempt = db().execute('SELECT count FROM login_attempts WHERE key=?', (attempt_key,)).fetchone()
             if attempt and attempt['count'] >= 10:
                 fail('登录失败次数过多，请在 15 分钟后重试', 429)
-            u = db().execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
-            valid = u and check_password_hash(u['password'], password)
-            if not valid:
-                db().execute('INSERT INTO login_attempts VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1', (attempt_key, int(time.time()) + 900))
-            else:
+            # Reserve an attempt atomically, then release the write lock before hashing.
+            db().execute('INSERT INTO login_attempts VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1', (attempt_key, int(time.time()) + 900))
+        u = db().execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+        valid = u and check_password_hash(u['password'], password)
+        if valid:
+            with transaction():
                 db().execute('DELETE FROM login_attempts WHERE key=?', (attempt_key,))
         if not valid:
             fail('账号或密码不正确', 401)
@@ -287,16 +293,20 @@ def create_app(config=None):
         with transaction():
             if b.get('id') is not None:
                 did = integer(b['id'], '菜品编号', 1)
-                original = db().execute('SELECT category FROM dishes WHERE id=?', (did,)).fetchone()
+                original = db().execute('SELECT category,version,stock FROM dishes WHERE id=?', (did,)).fetchone()
                 if not original:
                     fail('菜品不存在', 404)
+                if type(b.get('version')) is not int or b['version'] != original['version']:
+                    fail('菜品或库存已变化，请关闭编辑窗口并刷新菜单后重试', 409)
                 category = b.get('category', original['category'])
-                db().execute('UPDATE dishes SET name=?,description=?,price=?,stock=?,active=?,image=?,emoji=?,category=? WHERE id=?', (*values, category, did))
+                db().execute('UPDATE dishes SET name=?,description=?,price=?,stock=?,active=?,image=?,emoji=?,category=?,version=version+1 WHERE id=?', (*values, category, did))
+                stock_delta = values[3] - original['stock']
             else:
                 # Older clients can still save dishes; the new UI always asks for a category.
                 category = b.get('category', '未分类')
                 did = db().execute('INSERT INTO dishes(name,description,price,stock,active,image,emoji,category) VALUES(?,?,?,?,?,?,?,?)', (*values, category)).lastrowid
-            audit('保存菜品', {'id': did, 'name': values[0], 'category': category})
+                stock_delta = values[3]
+            audit('保存菜品', {'id': did, 'name': values[0], 'category': category, 'stock': values[3], 'stock_delta': stock_delta})
         return jsonify(id=did)
 
     @app.post('/api/admin/upload')
@@ -359,19 +369,28 @@ def create_app(config=None):
         raw = b.get('items')
         if not isinstance(raw, list) or not 1 <= len(raw) <= 50:
             fail('请选择 1 到 50 种菜品')
+        normalized, seen = [], set()
+        for item in raw:
+            if not isinstance(item, dict):
+                fail('菜品格式错误')
+            did = integer(item.get('id'), '菜品编号', 1)
+            quantity = integer(item.get('quantity'), '数量', 1, 100)
+            price = integer(item.get('price'), '积分单价', 1, 10000)
+            if did in seen:
+                fail('菜品重复，请合并数量')
+            seen.add(did)
+            normalized.append({'id': did, 'price': price, 'quantity': quantity})
+        normalized.sort(key=lambda item: item['id'])
         with transaction():
-            prior = db().execute('SELECT id FROM orders WHERE user_id=? AND request_key=?', (g.user['id'], rk)).fetchone()
+            prior = db().execute('SELECT id,items,note FROM orders WHERE user_id=? AND request_key=?', (g.user['id'], rk)).fetchone()
             if prior:
+                original = sorted([{'id': i['id'], 'price': i['price'], 'quantity': i['quantity']} for i in json.loads(prior['items'])], key=lambda i: i['id'])
+                if original != normalized or prior['note'] != note:
+                    fail('该下单标识已用于不同内容，请重新确认订单', 409)
                 return jsonify(id=prior['id'])
-            items, total, seen = [], 0, set()
-            for item in raw:
-                if not isinstance(item, dict):
-                    fail('菜品格式错误')
-                did = integer(item.get('id'), '菜品编号', 1)
-                qty = integer(item.get('quantity'), '数量', 1, 100)
-                if did in seen:
-                    fail('菜品重复，请合并数量')
-                seen.add(did)
+            items, total = [], 0
+            for item in normalized:
+                did, qty = item['id'], item['quantity']
                 d = db().execute('SELECT * FROM dishes WHERE id=?', (did,)).fetchone()
                 if not d or not d['active']:
                     fail('菜品已下架，请刷新菜单', 409)
@@ -386,7 +405,7 @@ def create_app(config=None):
                                (g.user['id'], total, note, json.dumps(items, ensure_ascii=False), rk, history)).lastrowid
             move(g.user['id'], -total, '点餐消费', g.user['id'], oid)
             for item in items:
-                db().execute('UPDATE dishes SET stock=stock-? WHERE id=?', (item['quantity'], item['id']))
+                db().execute('UPDATE dishes SET stock=stock-?,version=version+1 WHERE id=?', (item['quantity'], item['id']))
         return jsonify(id=oid)
 
     @app.post('/api/orders/<int:oid>/status')
@@ -413,7 +432,7 @@ def create_app(config=None):
                 move(o['user_id'], o['total'], reason or '取消订单退回', g.user['id'], oid)
                 if o['status'] == 'pending':
                     for item in json.loads(o['items']):
-                        db().execute('UPDATE dishes SET stock=stock+? WHERE id=?', (item['quantity'], item['id']))
+                        db().execute('UPDATE dishes SET stock=stock+?,version=version+1 WHERE id=?', (item['quantity'], item['id']))
             history = json.loads(o['history']) + [{'status': target, 'time': int(time.time())}]
             db().execute('UPDATE orders SET status=?,reason=?,history=?,updated=CURRENT_TIMESTAMP WHERE id=?', (target, reason, json.dumps(history), oid))
             audit('订单状态变更', {'order': oid, 'status': target, 'reason': reason})

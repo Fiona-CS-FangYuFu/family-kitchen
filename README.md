@@ -53,6 +53,16 @@ BROWSER_CHANNEL=chrome .venv/bin/python scripts/browser_test.py
 
 浏览器测试使用临时数据库和临时账号，不修改实际家庭数据。它验证邀请加入、图片上传、发票、手机下单、厨房接单完成、取消退款和流水，并将页面截图保存到 `artifacts/`。
 
+### 多成员压测与只读对账
+
+```bash
+.venv/bin/python scripts/stability_test.py --members 50 --concurrency 16 --rounds 4 --output artifacts/stability-50.json
+BROWSER_CHANNEL=chrome .venv/bin/python scripts/stability_test.py --members 100 --concurrency 32 --rounds 5 --soak-seconds 60 --browser --output artifacts/stability-100.json
+.venv/bin/python scripts/check_consistency.py --output artifacts/local-consistency.json
+```
+
+压测只对自身创建的临时数据库和临时 Gunicorn 服务发送请求，不接受线上服务地址。只读对账默认检查本地 `data/kitchen.sqlite3`，不会自动修复或改动业务数据。多成员压测结果、耗时、发现的问题与限制见 [稳定性与数据一致性测试报告](docs/稳定性与数据一致性测试报告.md)。
+
 ## 技术与文件
 
 - 后端：Flask，SQLite WAL，事务中校验余额、库存与订单状态。
