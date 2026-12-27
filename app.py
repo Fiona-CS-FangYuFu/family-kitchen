@@ -198,6 +198,9 @@ def create_app(config=None):
         if len(password) < 10:
             fail('密码至少需要 10 个字符')
         token = text(b.get('token'), '邀请码', 100)
+        # New codes are uppercase hex; previously issued link tokens remain valid.
+        if len(token) == 12 and all(c in '0123456789abcdefABCDEF' for c in token):
+            token = token.upper()
         hashed = generate_password_hash(password, method='pbkdf2:sha256:1000000')
         with transaction():
             invite = db().execute('SELECT * FROM invites WHERE token=? AND used=0 AND expires>?', (token, int(time.time()))).fetchone()
@@ -266,8 +269,19 @@ def create_app(config=None):
         all_orders = g.user['role'] == 'admin' and request.args.get('all') == '1'
         sql = 'SELECT o.*,u.nickname FROM orders o JOIN users u ON u.id=o.user_id'
         args = () if all_orders else (g.user['id'],)
-        if not all_orders:
-            sql += ' WHERE user_id=?'
+        if 'user_id' in request.args:
+            if g.user['role'] != 'admin':
+                fail('仅管理员可以查看指定成员的订单', 403)
+            try:
+                uid = int(request.args['user_id'])
+            except ValueError:
+                fail('成员编号无效')
+            if not db().execute('SELECT 1 FROM users WHERE id=?', (uid,)).fetchone():
+                fail('成员不存在', 404)
+            sql += ' WHERE o.user_id=?'
+            args = (uid,)
+        elif not all_orders:
+            sql += ' WHERE o.user_id=?'
         rows = db().execute(sql + " ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, o.id DESC", args)
         result = []
         for row in rows:
@@ -389,11 +403,39 @@ def create_app(config=None):
     @app.post('/api/admin/invites')
     @auth(True)
     def invite():
-        token = secrets.token_urlsafe(24)
+        token = secrets.token_hex(6).upper()
+        expires = int(time.time()) + 7 * 86400
         with transaction():
-            db().execute('INSERT INTO invites(token,expires) VALUES(?,?)', (token, int(time.time()) + 7 * 86400))
+            while db().execute('SELECT 1 FROM invites WHERE token=?', (token,)).fetchone():
+                token = secrets.token_hex(6).upper()
+            db().execute('INSERT INTO invites(token,expires) VALUES(?,?)', (token, expires))
             audit('创建邀请', {'expires_in_days': 7})
-        return jsonify(token=token)
+        return jsonify(token=token, expires=expires)
+
+    @app.get('/api/admin/invites')
+    @auth(True)
+    def invite_list():
+        result = []
+        for row in db().execute('SELECT * FROM invites ORDER BY rowid DESC'):
+            item = dict(row)
+            item['status'] = ('used' if row['used'] == 1 else 'revoked' if row['used'] == 2
+                              else 'expired' if row['expires'] <= int(time.time()) else 'active')
+            result.append(item)
+        return jsonify(result)
+
+    @app.post('/api/admin/invites/<token>/revoke')
+    @auth(True)
+    def revoke_invite(token):
+        with transaction():
+            invite = db().execute('SELECT * FROM invites WHERE token=?', (token,)).fetchone()
+            if not invite:
+                fail('邀请码不存在', 404)
+            if invite['used'] == 1:
+                fail('邀请码已经使用，不能撤销已加入的成员', 409)
+            if invite['used'] == 0:
+                db().execute('UPDATE invites SET used=2 WHERE token=?', (token,))
+                audit('停用邀请码', {'token': token})
+        return jsonify(ok=True)
 
     @app.get('/api/admin/audit')
     @auth(True)

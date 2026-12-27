@@ -213,3 +213,46 @@ def test_backup_restore(app, tmp_path):
         backup(source, target)
     with pytest.raises(ValueError):
         backup(source, source / 'nested')
+
+
+def test_invite_codes_list_revoke_and_case(app):
+    chef, alice = login(app), login(app, 'alice')
+    generated = post(chef, '/admin/invites', {}).json
+    token = generated['token']
+    assert len(token) == 12 and token == token.upper()
+    assert chef.get('/api/admin/invites').json[0]['status'] == 'active'
+    assert alice.get('/api/admin/invites').status_code == 403
+    assert post(alice, '/admin/invites', {}).status_code == 403
+    assert post(alice, f'/admin/invites/{token}/revoke', {}).status_code == 403
+    newcomer = app.test_client()
+    payload = {'username': 'friend', 'nickname': '朋友', 'password': 'friend-test-pass', 'token': token.lower()}
+    assert post(newcomer, '/join', payload).status_code == 200
+    assert chef.get('/api/admin/invites').json[0]['status'] == 'used'
+    assert post(chef, f'/admin/invites/{token}/revoke', {}).status_code == 409
+    revoked = post(chef, '/admin/invites', {}).json['token']
+    for _ in range(2):
+        assert post(chef, f'/admin/invites/{revoked}/revoke', {}).status_code == 200
+    assert chef.get('/api/admin/invites').json[0]['status'] == 'revoked'
+    assert post(app.test_client(), '/join', {**payload, 'username': 'another', 'token': revoked}).status_code == 400
+    with sqlite3.connect(app.config['DATABASE']) as db:
+        db.execute("INSERT INTO invites VALUES('OLD-URL-Token',9999999999,0)")
+        db.execute("INSERT INTO invites VALUES('old-expired',0,0)")
+    assert any(i['status'] == 'expired' for i in chef.get('/api/admin/invites').json)
+    assert post(app.test_client(), '/join', {**payload, 'username': 'legacy', 'token': 'OLD-URL-Token'}).status_code == 200
+
+
+def test_admin_member_orders_are_filtered_and_private(app):
+    chef, alice, did, _ = setup(app)
+    bob = login(app, 'bob')
+    assert post(chef, '/admin/points', {'user_id': 3, 'delta': 100, 'reason': '朋友饭票', 'request_key': 'bob-points'}).status_code == 200
+    alice_id = buy(alice, did).json['id']
+    bob_id = buy(bob, did).json['id']
+    assert [o['id'] for o in chef.get('/api/orders?user_id=2').json] == [alice_id]
+    assert [o['id'] for o in chef.get('/api/orders?all=1&user_id=3').json] == [bob_id]
+    assert chef.get('/api/orders?user_id=1').json == []
+    assert chef.get('/api/orders?user_id=999').status_code == 404
+    assert chef.get('/api/orders?user_id=invalid').status_code == 400
+    assert alice.get('/api/orders?user_id=3').status_code == 403
+    assert bob.get('/api/orders?all=1&user_id=2').status_code == 403
+    assert chef.get('/api/ledger?user_id=2').json[0]['after_balance'] == 80
+    assert all(o['user_id'] == 2 for o in alice.get('/api/orders?all=1').json)
