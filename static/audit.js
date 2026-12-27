@@ -18,6 +18,10 @@ function auditEntry(record, people) {
       const titles = {accepted:'接下了一笔订单', cooking:'开始制作这餐饭', completed:'这一餐，可以开饭啦', cancelled:'取消了一笔订单', rejected:'拒绝了一笔订单'};
       return {type:'orders', title:titles[detail.status] || '更新了订单状态', detail:detail.reason || '已同步更新订单进度', reference:detail.order ? `订单 #${String(detail.order).padStart(4,'0')}` : '订单处理', tag:labels[detail.status] || '订单处理'};
     }
+    case '确认现金收款':
+      return {type:'cash', title:`确认收到${memberName}的转账`, detail:detail.reason || `${detail.date || ''} 的点餐账单已支付`, amount:`¥${detail.amount}`, tag:'收款记账'};
+    case '确认现金退款':
+      return {type:'cash', title:`已向${memberName}退还现金`, detail:detail.reason || '已确认退还取消订单的现金', amount:`−¥${detail.amount}`, negative:true, tag:'退款记账'};
     case '创建邀请':
       return {type:'invites', title:'生成了一个邀请码', detail:`邀请家人和朋友入座，有效期 ${detail.expires_in_days || 7} 天`, tag:'邀请成员'};
     case '停用邀请码':
@@ -31,6 +35,7 @@ function auditIcon(type) {
   const paths = {
     menu:'<path d="M4 11h16M5 15h14M8 5v3m4-3v3m4-3v3M4 19h16"/>',
     orders:'<path d="M8 4H5v16h14V4h-3M9 3h6v4H9zM8 12h8M8 16h5"/>',
+    cash:'<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18m-5 5h2"/>',
     points:'<path d="M3 7h18v4a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4V7zM15 8v2m0 3v1m0 3v1"/>',
     invites:'<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m3-11v6m-3-3h6"/>',
     other:'<path d="M4 12h4l3-7 3 14 3-7h3"/>'
@@ -50,7 +55,7 @@ function renderAudit(records, people, filter) {
   yesterdayDate.setDate(now.getDate() - 1);
   const yesterday = dateKey(yesterdayDate);
   const entries = records.map(record => ({...record, view:auditEntry(record, people), date:auditDate(record.created)}));
-  const categories = [['all','全部记录'],['menu','菜单'],['orders','订单'],['points','饭票'],['invites','邀请']];
+  const categories = [['all','全部记录'],['menu','菜单'],['orders','订单'],['points','饭票'],['invites','邀请'],['cash','收退款']];
   const selected = entries.filter(entry => filter === 'all' || entry.view.type === filter);
   const groups = new Map();
   for (const entry of selected) {
@@ -64,7 +69,7 @@ function renderAudit(records, people, filter) {
     const fullDate = date.toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:'numeric',weekday:'long'});
     return `<section class="audit-day" aria-label="${esc(fullDate)}的操作"><div class="audit-day-heading"><h3>${esc(dayTitle)}</h3><span>${esc(fullDate)} · ${items.length} 条</span></div><div class="audit-timeline">${items.map(entry => {
       const view = entry.view;
-      return `<article class="audit-event audit-${view.type}"><div class="audit-marker">${auditIcon(view.type)}</div><div class="audit-event-card"><div class="audit-event-meta"><span class="audit-person"><span class="audit-person-dot">${esc(entry.nickname.slice(0,1))}</span>${esc(entry.nickname)}</span><time datetime="${esc(entry.date.toISOString())}" title="${esc(entry.date.toLocaleString('zh-CN'))}">${esc(entry.date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}))}</time></div><div class="audit-event-main"><h3>${esc(view.title)}</h3>${view.amount !== undefined ? `<span class="audit-amount ${view.negative ? 'negative' : ''}">${esc(view.amount)}<small>饭票</small></span>` : `<span class="audit-type">${esc(view.tag)}</span>`}</div><p class="audit-description">${esc(view.detail)}</p>${view.reference ? `<div class="audit-reference">${esc(view.reference)}</div>` : ''}</div></article>`;
+      return `<article class="audit-event audit-${view.type}"><div class="audit-marker">${auditIcon(view.type)}</div><div class="audit-event-card"><div class="audit-event-meta"><span class="audit-person"><span class="audit-person-dot">${esc(entry.nickname.slice(0,1))}</span>${esc(entry.nickname)}</span><time datetime="${esc(entry.date.toISOString())}" title="${esc(entry.date.toLocaleString('zh-CN'))}">${esc(entry.date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}))}</time></div><div class="audit-event-main"><h3>${esc(view.title)}</h3>${view.amount !== undefined ? `<span class="audit-amount ${view.negative ? 'negative' : ''}">${esc(view.amount)}${view.type==='cash'?'':'<small>饭票</small>'}</span>` : `<span class="audit-type">${esc(view.tag)}</span>`}</div><p class="audit-description">${esc(view.detail)}</p>${view.reference ? `<div class="audit-reference">${esc(view.reference)}</div>` : ''}</div></article>`;
     }).join('')}</div></section>`;
   }).join('');
   return `<div class="audit-page"><div class="section-head audit-heading"><div><div class="eyebrow">家庭管理 · 点滴留痕</div><h2>操作记录</h2><p>菜单、饭票和每一餐的进度，都记在这里。</p></div><button class="ghost small audit-refresh" data-action="refresh">↻ 刷新记录</button></div><div class="audit-summary"><div><span>最近记录</span><strong>${records.length}<small> 条</small></strong><p>展示最近 100 条操作</p></div><div><span>今日操作</span><strong>${entries.filter(entry=>dateKey(entry.date)===today).length}<small> 次</small></strong><p>在这些记录中，今天的足迹</p></div><div><span>饭票调整</span><strong>${entries.filter(entry=>entry.view.type==='points').length}<small> 次</small></strong><p>每一份饭票，都有来处</p></div></div><div class="audit-filters" role="group" aria-label="按操作类型筛选">${categories.map(([key,label])=>`<button data-audit-filter="${key}" aria-pressed="${filter===key}" class="${filter===key?'selected':''}">${label}<span>${key==='all'?records.length:entries.filter(entry=>entry.view.type===key).length}</span></button>`).join('')}</div>${sections || `<div class="audit-empty">${auditIcon('other')}<h3>${records.length ? '还没有这类操作' : '这里将记下小饭馆的日常'}</h3><p>${records.length ? '试试其他分类，看看最近的变化。' : '发布菜单、发放饭票或处理订单后，记录就会出现在这里。'}</p></div>`}<div class="audit-footnote">仅管理员可见 · 按最新操作排列</div></div>`;

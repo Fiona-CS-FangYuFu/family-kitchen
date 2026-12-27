@@ -6,6 +6,7 @@ import sqlite3
 import time
 import tempfile
 from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 
@@ -17,6 +18,28 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE = Path(__file__).resolve().parent
 DISH_CATEGORIES = ('荤菜', '素菜', '饮料', '汤类', '大餐')
+BUSINESS_TIMEZONE = timezone(timedelta(hours=8))
+BILLING_SCHEMA = (
+    '''CREATE TABLE IF NOT EXISTS cash_receipts(
+        id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+        order_date TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>0),
+        note TEXT NOT NULL, actor INTEGER NOT NULL REFERENCES users(id),
+        request_key TEXT NOT NULL, payload TEXT NOT NULL,
+        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(actor,request_key))''',
+    '''CREATE TABLE IF NOT EXISTS cash_receipt_items(
+        order_id INTEGER PRIMARY KEY REFERENCES orders(id),
+        receipt_id INTEGER NOT NULL REFERENCES cash_receipts(id),
+        amount INTEGER NOT NULL CHECK(amount>0))''',
+    '''CREATE TABLE IF NOT EXISTS cash_refunds(
+        id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL UNIQUE REFERENCES cash_receipt_items(order_id),
+        amount INTEGER NOT NULL CHECK(amount>0), note TEXT NOT NULL,
+        actor INTEGER NOT NULL REFERENCES users(id), request_key TEXT NOT NULL,
+        payload TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(actor,request_key))''',
+    'CREATE INDEX IF NOT EXISTS orders_created_index ON orders(created)',
+    'CREATE INDEX IF NOT EXISTS receipts_created_index ON cash_receipts(created)',
+    'CREATE INDEX IF NOT EXISTS refunds_created_index ON cash_refunds(created)',
+)
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, nickname TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0));
 CREATE TABLE IF NOT EXISTS invites(token TEXT PRIMARY KEY, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
@@ -82,15 +105,19 @@ def create_app(config=None):
                 for name, category in [('番茄炒鸡蛋', '素菜'), ('红烧肉', '荤菜'), ('蒜蓉西兰花', '素菜'), ('玉米排骨汤', '汤类')]:
                     conn.execute("UPDATE dishes SET category=? WHERE name=? AND category='未分类'", (category, name))
                 conn.execute('PRAGMA user_version=1')
+            if conn.execute('PRAGMA user_version').fetchone()[0] < 2:
+                for statement in BILLING_SCHEMA:
+                    conn.execute(statement)
+                conn.execute('PRAGMA user_version=2')
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
     @contextmanager
-    def transaction():
+    def transaction(immediate=True):
         conn = db()
-        conn.execute('BEGIN IMMEDIATE')
+        conn.execute('BEGIN IMMEDIATE' if immediate else 'BEGIN')
         try:
             yield conn
             conn.commit()
@@ -404,6 +431,149 @@ def create_app(config=None):
             except ValueError:
                 fail('成员编号无效')
         return jsonify([dict(r) for r in db().execute('SELECT l.*,u.nickname AS actor_name FROM ledger l JOIN users u ON u.id=l.actor WHERE user_id=? ORDER BY l.id DESC', (uid,))])
+
+    def billing_date(value):
+        if not isinstance(value, str):
+            fail('请选择有效日期')
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            fail('日期格式应为 YYYY-MM-DD')
+        if parsed.isoformat() != value:
+            fail('日期格式应为 YYYY-MM-DD')
+        return value
+
+    @app.get('/api/admin/billing')
+    @auth(True)
+    def daily_billing():
+        today = datetime.now(BUSINESS_TIMEZONE).date().isoformat()
+        day = billing_date(request.args.get('date', today))
+        with transaction(False):
+            people = {}
+            for person in db().execute('SELECT id,nickname,username,role FROM users ORDER BY id'):
+                people[person['id']] = {**dict(person), 'points': 0, 'amount_due': 0,
+                    'amount_paid': 0, 'amount_unpaid': 0, 'refund_due': 0, 'orders': []}
+            rows = db().execute('''SELECT o.*,ri.receipt_id, r.created AS paid_at,
+                r.note AS payment_note, payer.nickname AS payment_actor,
+                f.id AS refund_id, f.created AS refunded_at, f.note AS refund_note
+                FROM orders o LEFT JOIN cash_receipt_items ri ON ri.order_id=o.id
+                LEFT JOIN cash_receipts r ON r.id=ri.receipt_id
+                LEFT JOIN users payer ON payer.id=r.actor
+                LEFT JOIN cash_refunds f ON f.order_id=o.id
+                WHERE date(o.created,'+8 hours')=? ORDER BY o.id DESC''', (day,))
+            for row in rows:
+                order = dict(row)
+                order['items'] = json.loads(order['items'])
+                order.pop('request_key')
+                order.pop('history')
+                member = people[order['user_id']]
+                cancelled = order['status'] in ('cancelled', 'rejected')
+                paid = order['receipt_id'] is not None
+                if not cancelled:
+                    member['points'] += order['total']
+                    member['amount_due'] += order['total']
+                    member['amount_paid' if paid else 'amount_unpaid'] += order['total']
+                    order['payment_status'] = 'paid' if paid else 'unpaid'
+                elif paid:
+                    order['payment_status'] = 'refunded' if order['refund_id'] else 'refund_due'
+                    if not order['refund_id']:
+                        member['refund_due'] += order['total']
+                else:
+                    order['payment_status'] = 'cancelled'
+                member['orders'].append(order)
+            for member in people.values():
+                member['order_count'] = sum(o['status'] not in ('cancelled', 'rejected') for o in member['orders'])
+                member['payment_status'] = ('partial' if member['amount_paid'] else 'unpaid') if member['amount_unpaid'] else 'paid' if member['amount_due'] else 'none'
+            receipts = [dict(row) for row in db().execute('''SELECT r.id,r.user_id,r.order_date,r.amount,r.note,r.created,
+                u.nickname,a.nickname AS actor_name FROM cash_receipts r
+                JOIN users u ON u.id=r.user_id JOIN users a ON a.id=r.actor
+                WHERE date(r.created,'+8 hours')=? ORDER BY r.id DESC''', (day,))]
+            for receipt in receipts:
+                receipt['type'] = 'payment'
+                receipt['order_ids'] = [r['order_id'] for r in db().execute('SELECT order_id FROM cash_receipt_items WHERE receipt_id=? ORDER BY order_id', (receipt['id'],))]
+            refunds = [dict(row) for row in db().execute('''SELECT f.id,o.user_id,date(o.created,'+8 hours') AS order_date,
+                f.amount,f.note,f.created,f.order_id,u.nickname,a.nickname AS actor_name FROM cash_refunds f
+                JOIN orders o ON o.id=f.order_id JOIN users u ON u.id=o.user_id
+                JOIN users a ON a.id=f.actor WHERE date(f.created,'+8 hours')=? ORDER BY f.id DESC''', (day,))]
+            for refund in refunds:
+                refund['type'] = 'refund'
+                refund['order_ids'] = [refund.pop('order_id')]
+            summary = {field: sum(person[field] for person in people.values()) for field in
+                       ('points', 'amount_due', 'amount_paid', 'amount_unpaid', 'refund_due', 'order_count')}
+            summary['cash_received'] = sum(r['amount'] for r in receipts)
+            summary['cash_refunded'] = sum(r['amount'] for r in refunds)
+            summary['net_income'] = summary['cash_received'] - summary['cash_refunded']
+            transactions = sorted(receipts + refunds, key=lambda r: (r['created'], r['id']), reverse=True)
+        return jsonify(date=day, today=today, rate=1, timezone='Asia/Shanghai', summary=summary,
+                       members=list(people.values()), transactions=transactions)
+
+    @app.post('/api/admin/billing/payments')
+    @auth(True)
+    def record_payment():
+        b = body()
+        uid = integer(b.get('user_id'), '成员编号', 1)
+        day = billing_date(b.get('date'))
+        amount = integer(b.get('amount'), '收款金额', 1, 1000000000)
+        note = text(b.get('note', ''), '收款备注', 200, False)
+        rk = key(b.get('request_key'))
+        raw = b.get('order_ids')
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 200:
+            fail('请选择 1 到 200 笔待收款订单')
+        ids = sorted(integer(oid, '订单编号', 1) for oid in raw)
+        if len(set(ids)) != len(ids):
+            fail('订单编号不能重复')
+        payload = json.dumps([uid, day, ids, amount, note], ensure_ascii=False)
+        with transaction():
+            old = db().execute('SELECT id,payload,amount FROM cash_receipts WHERE actor=? AND request_key=?', (g.user['id'], rk)).fetchone()
+            if old:
+                if old['payload'] != payload:
+                    fail('操作标识已使用，请重新打开确认窗口', 409)
+                return jsonify(id=old['id'], amount=old['amount'])
+            total = 0
+            for oid in ids:
+                order = db().execute("SELECT *,date(created,'+8 hours') AS day FROM orders WHERE id=?", (oid,)).fetchone()
+                if not order or order['user_id'] != uid or order['day'] != day:
+                    fail('订单不属于该成员或所选日期，请刷新账本', 409)
+                if order['status'] in ('cancelled', 'rejected'):
+                    fail('订单已经取消或拒绝，请刷新后重新确认', 409)
+                if db().execute('SELECT 1 FROM cash_receipt_items WHERE order_id=?', (oid,)).fetchone():
+                    fail('其中有订单已确认收款，请刷新账本', 409)
+                total += order['total']
+            if total != amount:
+                fail('订单金额已变化，请刷新账本并重新确认', 409)
+            rid = db().execute('INSERT INTO cash_receipts(user_id,order_date,amount,note,actor,request_key,payload) VALUES(?,?,?,?,?,?,?)',
+                (uid, day, total, note, g.user['id'], rk, payload)).lastrowid
+            for oid in ids:
+                db().execute('INSERT INTO cash_receipt_items(order_id,receipt_id,amount) SELECT id,?,total FROM orders WHERE id=?', (rid, oid))
+            audit('确认现金收款', {'member': uid, 'amount': total, 'date': day, 'orders': ids, 'reason': note})
+        return jsonify(id=rid, amount=total)
+
+    @app.post('/api/admin/billing/refunds')
+    @auth(True)
+    def record_cash_refund():
+        b = body()
+        oid = integer(b.get('order_id'), '订单编号', 1)
+        amount = integer(b.get('amount'), '退款金额', 1, 1000000000)
+        note = text(b.get('note', ''), '退款备注', 200, False)
+        rk = key(b.get('request_key'))
+        payload = json.dumps([oid, amount, note], ensure_ascii=False)
+        with transaction():
+            old = db().execute('SELECT id,payload FROM cash_refunds WHERE actor=? AND request_key=?', (g.user['id'], rk)).fetchone()
+            if old:
+                if old['payload'] != payload:
+                    fail('操作标识已使用，请重新打开确认窗口', 409)
+                return jsonify(id=old['id'])
+            order = db().execute('SELECT o.*,ri.amount AS paid_amount FROM orders o JOIN cash_receipt_items ri ON ri.order_id=o.id WHERE o.id=?', (oid,)).fetchone()
+            if not order or order['status'] not in ('cancelled', 'rejected'):
+                fail('只能确认已收款且已经取消或拒绝的订单退款', 409)
+            if order['paid_amount'] != amount:
+                fail('退款金额不正确，请刷新账本', 409)
+            if db().execute('SELECT 1 FROM cash_refunds WHERE order_id=?', (oid,)).fetchone():
+                fail('该订单已登记退款，请勿重复操作', 409)
+            fid = db().execute('INSERT INTO cash_refunds(order_id,amount,note,actor,request_key,payload) VALUES(?,?,?,?,?,?)',
+                (oid, amount, note, g.user['id'], rk, payload)).lastrowid
+            audit('确认现金退款', {'member': order['user_id'], 'amount': amount, 'order': oid, 'reason': note})
+        return jsonify(id=fid)
 
     @app.get('/api/admin/members')
     @auth(True)

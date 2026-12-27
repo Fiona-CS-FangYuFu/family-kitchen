@@ -317,7 +317,7 @@ def test_category_migration_preserves_legacy_data_and_is_repeatable(tmp_path):
     config = {'TESTING': True, 'DATA_DIR': str(directory), 'DATABASE': str(path)}
     create_app(config)
     with sqlite3.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 1
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 2
         assert db.execute('SELECT name,price,stock,category FROM dishes WHERE id=7').fetchone() == ('拿手菜', 27, 12, '未分类')
         assert db.execute('SELECT category FROM dishes WHERE id=8').fetchone()[0] == '荤菜'
         assert db.execute('SELECT balance,password FROM users WHERE id=1').fetchone() == (73, 'stored-hash')
