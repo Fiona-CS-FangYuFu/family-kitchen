@@ -1,0 +1,31 @@
+.order-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 24px 0 0;
+}
+.order-page-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--green);
+  font-variant-numeric: tabular-nums;
+}
+.order-page-controls button { min-height: 38px; }
+.order-page-controls span { padding: 0 4px; white-space: nowrap; }
+.order-page-controls button:disabled { opacity: .5; }
+.order-heading { scroll-margin-top: 16px; }
+[data-order-id], .member-orders { overflow-wrap: anywhere; }
+dialog .order-pagination { justify-content: center; }
+@media(max-width: 760px) {
+  .order-pagination { justify-content: center; }
+  .order-page-controls { gap: 5px; }
+  .order-page-controls button { padding: 7px 9px; min-height: 40px; }
+  .order-heading button { white-space: nowrap; }
+  .order-heading p { font-size: 13px; }
+}

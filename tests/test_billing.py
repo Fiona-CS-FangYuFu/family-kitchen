@@ -189,6 +189,6 @@ def test_billing_migration_preserves_old_orders_and_never_invents_payments(app):
     assert member_bill(new_chef)['orders'][0]['id'] == oid
     assert balance(login(upgraded, 'alice')) == 80
     with sqlite3.connect(app.config['DATABASE']) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 3
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 5
     create_app({key: app.config[key] for key in ['TESTING', 'DATA_DIR', 'DATABASE']})
     assert bills(new_chef)['summary']['amount_unpaid'] == 20

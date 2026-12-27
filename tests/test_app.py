@@ -238,7 +238,7 @@ def test_invite_codes_list_revoke_and_case(app):
         db.execute("INSERT INTO invites VALUES('OLD-URL-Token',9999999999,0)")
         db.execute("INSERT INTO invites VALUES('old-expired',0,0)")
     assert any(i['status'] == 'expired' for i in chef.get('/api/admin/invites').json)
-    assert post(app.test_client(), '/join', {**payload, 'username': 'legacy', 'token': 'OLD-URL-Token'}).status_code == 200
+    assert post(app.test_client(), '/join', {**payload, 'username': 'legacy', 'nickname': '老朋友', 'token': 'OLD-URL-Token'}).status_code == 200
 
 
 def test_admin_member_orders_are_filtered_and_private(app):
@@ -317,7 +317,7 @@ def test_category_migration_preserves_legacy_data_and_is_repeatable(tmp_path):
     config = {'TESTING': True, 'DATA_DIR': str(directory), 'DATABASE': str(path)}
     create_app(config)
     with sqlite3.connect(path) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 3
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 5
         assert db.execute('SELECT name,price,stock,category FROM dishes WHERE id=7').fetchone() == ('拿手菜', 27, 12, '未分类')
         assert db.execute('SELECT category FROM dishes WHERE id=8').fetchone()[0] == '荤菜'
         assert db.execute('SELECT balance,password FROM users WHERE id=1').fetchone() == (73, 'stored-hash')

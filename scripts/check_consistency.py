@@ -88,9 +88,14 @@ def check_database(database, initial_stock=None):
             notes.append('No historical restock baseline supplied: stock checked for nonnegative values only; test runs additionally reconcile known opening quantities.')
         receipts = {r['id']: dict(r) for r in connection.execute('SELECT * FROM cash_receipts')}
         paid_items = {r['order_id']: dict(r) for r in connection.execute('SELECT * FROM cash_receipt_items')}
+        reversals, archived_items = {}, []
+        if connection.execute('PRAGMA user_version').fetchone()[0] >= 4:
+            reversals = {row['receipt_id']: dict(row) for row in connection.execute('SELECT * FROM cash_receipt_reversals')}
+            archived_items = connection.execute('SELECT * FROM cash_reversed_items').fetchall()
         refunds = [dict(r) for r in connection.execute('SELECT * FROM cash_refunds')]
         receipt_sums = defaultdict(int)
-        for oid, item in paid_items.items():
+        for item in [*paid_items.values(), *archived_items]:
+            oid = item['order_id']
             order, receipt = orders.get(oid), receipts.get(item['receipt_id'])
             if not order or not receipt:
                 errors.append({'check': 'receipt_reference', 'order_id': oid})
@@ -99,6 +104,10 @@ def check_database(database, initial_stock=None):
             if item['amount'] != order['total'] or receipt['user_id'] != order['user_id'] or receipt['order_date'] != day:
                 errors.append({'check': 'receipt_order_amount', 'order_id': oid})
             receipt_sums[item['receipt_id']] += item['amount']
+        active_receipts = {item['receipt_id'] for item in paid_items.values()}
+        for receipt_id, reversal in reversals.items():
+            if not reversal['reason'].strip() or receipt_id in active_receipts:
+                errors.append({'check': 'receipt_reversals', 'receipt_id': receipt_id})
         for rid, receipt in receipts.items():
             if receipt['amount'] != receipt_sums[rid] or receipt['amount'] <= 0:
                 errors.append({'check': 'receipt_total', 'receipt_id': rid})
@@ -106,8 +115,8 @@ def check_database(database, initial_stock=None):
             order, item = orders.get(refund['order_id']), paid_items.get(refund['order_id'])
             if not order or not item or order['status'] not in ('cancelled', 'rejected') or refund['amount'] != item['amount']:
                 errors.append({'check': 'cash_refund', 'refund_id': refund['id']})
-        passed.extend(['receipt_order_amounts', 'receipt_totals', 'cash_refunds'])
-        counts = {'members': len(users), 'dishes': len(dishes), 'orders': len(orders), 'ledger_entries': len(ledger), 'receipts': len(receipts), 'cash_refunds': len(refunds)}
+        passed.extend(['receipt_order_amounts', 'receipt_totals', 'receipt_reversals', 'cash_refunds'])
+        counts = {'members': len(users), 'dishes': len(dishes), 'orders': len(orders), 'ledger_entries': len(ledger), 'receipts': len(receipts), 'cash_refunds': len(refunds), 'reversals': len(reversals)}
     finally:
         connection.rollback()
         connection.close()
@@ -137,7 +146,7 @@ def check_bill_response(bill):
                 errors.append(f'member_{member["id"]}_{field}')
         if member['amount_paid'] + member['amount_unpaid'] != member['amount_due']:
             errors.append('paid_plus_unpaid')
-    received = sum(r['amount'] for r in bill['transactions'] if r['type'] == 'payment')
+    received = sum(row['amount'] for row in bill['transactions'] if row['type'] == 'payment' and not row.get('reversed_at'))
     refunded = sum(r['amount'] for r in bill['transactions'] if r['type'] == 'refund')
     if summary['cash_received'] != received or summary['cash_refunded'] != refunded or summary['net_income'] != received-refunded:
         errors.append('cashflow_total')
@@ -159,7 +168,10 @@ def check_bill_against_database(database, bill):
         pending_refund = connection.execute("""SELECT COALESCE(SUM(i.amount),0) FROM cash_receipt_items i
             JOIN orders o ON o.id=i.order_id LEFT JOIN cash_refunds f ON f.order_id=o.id
             WHERE date(o.created,'+8 hours')=? AND o.status IN ('cancelled','rejected') AND f.id IS NULL""",(day,)).fetchone()[0]
-        received = connection.execute("SELECT COALESCE(SUM(amount),0) FROM cash_receipts WHERE date(created,'+8 hours')=?",(day,)).fetchone()[0]
+        receipts_query = "SELECT COALESCE(SUM(amount),0) FROM cash_receipts WHERE date(created,'+8 hours')=?"
+        if connection.execute('PRAGMA user_version').fetchone()[0] >= 4:
+            receipts_query += ' AND id NOT IN (SELECT receipt_id FROM cash_receipt_reversals)'
+        received = connection.execute(receipts_query, (day,)).fetchone()[0]
         refunded = connection.execute("SELECT COALESCE(SUM(amount),0) FROM cash_refunds WHERE date(created,'+8 hours')=?",(day,)).fetchone()[0]
         expected = {'points':row['due'],'amount_due':row['due'],'amount_paid':row['paid'],
                     'amount_unpaid':row['due']-row['paid'],'refund_due':pending_refund,'order_count':row['count'],

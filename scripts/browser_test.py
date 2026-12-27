@@ -1,6 +1,7 @@
 """Run a real Chromium walkthrough against an isolated temporary database."""
 import io
 import os
+import secrets
 import sqlite3
 import sys
 import tempfile
@@ -13,6 +14,161 @@ from PIL import Image
 from playwright.sync_api import sync_playwright, expect
 from werkzeug.security import generate_password_hash
 from werkzeug.serving import make_server
+
+
+def verify_receipt_correction(chef, member, bill, artifacts):
+    chef.get_by_role('button', name='我的饭票', exact=True).click()
+    chef.get_by_role('button', name='当日收退款记录').click()
+    original = chef.locator('.billing-transaction').filter(has_text='第一笔微信转账已收到')
+    expect(chef.locator('.billing-transaction').get_by_role('button', name='撤销收款', exact=True)).to_have_count(1)
+    original.get_by_role('button', name='撤销收款', exact=True).click()
+    confirmation = chef.get_by_role('button', name='确认撤销收款', exact=True)
+    confirmation.click()
+    expect(chef.locator('#billing-reversal-reason')).to_be_visible()
+    chef.locator('#billing-reversal-reason').fill('误把转账截图当成实际到账')
+    confirmation.click()
+    expect(chef.locator('dialog')).not_to_be_visible()
+    expect(chef.locator('[data-testid=net-income]')).to_have_text('¥0.00')
+    expect(chef.locator('[data-testid=daily-unpaid]')).to_have_text('¥20.00')
+    expect(chef.locator('[data-testid=cash-refunded]')).to_have_text('−¥20.00')
+    chef.get_by_role('button', name='当日收退款记录').click()
+    expect(original).to_contain_text('已撤销')
+    expect(original.get_by_role('button', name='撤销收款', exact=True)).to_have_count(0)
+    chef.screenshot(path=str(artifacts / 'mobile-reversed-receipt.png'), full_page=True)
+    chef.get_by_role('button', name='成员每日账单').click()
+    expect(bill.locator('.billing-status')).to_have_text('未支付')
+    bill.get_by_role('button', name='标为已支付', exact=True).click()
+    chef.locator('#billing-note').fill('重新核实，现已到账')
+    chef.get_by_role('button', name='确认已收到 ¥20.00', exact=True).click()
+    expect(chef.locator('[data-testid=net-income]')).to_have_text('¥20.00')
+    expect(bill.locator('.billing-status')).to_have_text('已支付')
+    member.get_by_role('button', name='我的饭票', exact=True).click()
+    expect(member.locator('.balance')).to_contain_text('80')
+    chef.get_by_role('button', name='操作记录', exact=True).click()
+    chef.locator('[data-audit-filter=cash]').click()
+    expect(chef.get_by_role('heading', name='撤销了小饭友的收款记录', exact=True)).to_be_visible()
+    expect(chef.locator('.audit-event').filter(has_text='误把转账截图当成实际到账')).to_be_visible()
+
+
+def add_cancelled_orders(member, url, count):
+    session = member.context.request
+    csrf = session.get(url + '/api/session').json()['csrf']
+    headers = {'X-CSRF-Token': csrf}
+    dishes = session.get(url + '/api/dishes').json()
+    drink = next(dish for dish in dishes if dish['name'] == '柠檬水')
+    for index in range(count):
+        order = session.post(url + '/api/orders', headers=headers, data={
+            'request_key': f'pagination-{index}',
+            'items': [{'id': drink['id'], 'price': drink['price'], 'quantity': 1}],
+        })
+        expect(order).to_be_ok()
+        order_id = order.json()['id']
+        cancelled = session.post(f'{url}/api/orders/{order_id}/status', headers=headers, data={'status': 'cancelled'})
+        expect(cancelled).to_be_ok()
+
+
+def verify_history_pages(container):
+    pager = container.locator('.order-pagination')
+    entries = container.locator('article.panel[data-order-id]')
+    previous_button = pager.get_by_role('button', name='上一页', exact=True)
+    next_button = pager.get_by_role('button', name='下一页', exact=True)
+    expect(pager).to_have_attribute('data-total', '21')
+    expect(pager).to_have_attribute('data-pages', '3')
+    expect(previous_button).to_be_disabled()
+    order_ids = []
+    for page_number, expected_count in enumerate([10, 10, 1], start=1):
+        if page_number > 1:
+            next_button.click()
+        expect(pager).to_have_attribute('data-page', str(page_number))
+        expect(entries).to_have_count(expected_count)
+        order_ids.extend(entries.evaluate_all('rows => rows.map(row => Number(row.dataset.orderId))'))
+    assert order_ids == list(range(21, 0, -1)), 'history skipped, duplicated or reordered an order'
+    expect(next_button).to_be_disabled()
+    previous_button.click()
+    expect(pager).to_have_attribute('data-page', '2')
+    expect(entries).to_have_count(10)
+    expect(entries.first).to_have_attribute('data-order-id', '11')
+
+
+def verify_pagination(chef, member, url, family, bill, artifacts):
+    add_cancelled_orders(member, url, 17)
+    member.get_by_role('button', name='我的订单', exact=True).click()
+    verify_history_pages(member.locator('main'))
+    assert member.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'order page overflows horizontally'
+    member.screenshot(path=str(artifacts / 'mobile-order-pages.png'), full_page=True)
+    chef.set_viewport_size({'width': 1280, 'height': 900})
+    chef.get_by_role('button', name='厨房订单', exact=True).click()
+    verify_history_pages(chef.locator('main'))
+    chef.get_by_role('button', name='家庭成员', exact=True).click()
+    family.get_by_role('button', name='查看订单', exact=True).click()
+    verify_history_pages(chef.locator('dialog'))
+    expect(chef.locator('dialog button[data-action=status]')).to_have_count(0)
+    chef.get_by_role('button', name='关闭', exact=True).click()
+    chef.get_by_role('button', name='我的饭票', exact=True).click()
+    chef.get_by_role('button', name='成员每日账单').click()
+    expect(chef.locator('[data-testid=net-income]')).to_have_text('¥20.00')
+    bill.get_by_role('button', name='查看明细', exact=True).click()
+    details = chef.locator('dialog')
+    entries = details.locator('article.billing-order')
+    expect(entries).to_have_count(10)
+    expect(entries.first).to_contain_text('#0021')
+    details.get_by_role('button', name='下一页', exact=True).click()
+    expect(entries.first).to_contain_text('#0011')
+    expect(entries).to_have_count(10)
+    details.get_by_role('button', name='下一页', exact=True).click()
+    expect(entries).to_have_count(1)
+    expect(entries.first).to_contain_text('#0001')
+    expect(entries.first).to_contain_text('已支付')
+    details.get_by_role('button', name='上一页', exact=True).click()
+    expect(entries).to_have_count(10)
+    chef.get_by_role('button', name='关闭', exact=True).click()
+
+
+def verify_member_password_reset(browser, chef, member, url, family, errors):
+    chef.get_by_role('button', name='家庭成员', exact=True).click()
+    admin_card = chef.locator('.member-card').filter(has=chef.get_by_role('heading', name='大厨'))
+    expect(admin_card).to_be_visible()
+    expect(admin_card.get_by_role('button', name='重置密码', exact=True)).to_have_count(0)
+    family.get_by_role('button', name='重置密码', exact=True).click()
+    chef.get_by_role('button', name='生成重置码', exact=True).click()
+    code_field = chef.locator('#reset-code')
+    expect(code_field).to_be_visible()
+    assert code_field.evaluate('field => field.readOnly')
+    reset_code = code_field.input_value()
+    assert reset_code
+    expect(chef.get_by_role('button', name='复制重置码', exact=True)).to_be_visible()
+    chef.get_by_role('button', name='关闭', exact=True).click()
+    recovery = browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+    try:
+        reset_page = recovery.new_page()
+        reset_page.on('pageerror', lambda error: errors.append(str(error)))
+        reset_page.goto(url)
+        reset_page.get_by_role('button', name='忘记密码？', exact=True).click()
+        form = reset_page.locator('#reset-form')
+        new_password = secrets.token_urlsafe(20)
+        form.locator('input[name=username]').fill('family')
+        form.locator('input[name=code]').fill(reset_code)
+        form.locator('input[name=password]').fill(new_password)
+        form.locator('input[name=confirm_password]').fill(new_password + 'x')
+        submit_reset = form.get_by_role('button', name='设置新密码', exact=True)
+        submit_reset.click()
+        expect(form.locator('.inline-error')).to_contain_text('一致')
+        expect(member.context.request.get(url + '/api/orders')).to_be_ok()
+        form.locator('input[name=confirm_password]').fill(new_password)
+        submit_reset.click()
+        login_button = reset_page.get_by_role('button', name='登录小饭馆', exact=True)
+        expect(login_button).to_be_visible()
+        assert member.context.request.get(url + '/api/orders').status == 401
+        member.reload()
+        expect(member.get_by_role('button', name='登录小饭馆', exact=True)).to_be_visible()
+        reset_page.get_by_label('账号', exact=True).fill('family')
+        reset_page.get_by_label('密码', exact=True).fill(new_password)
+        login_button.click()
+        expect(reset_page.locator('header .badge')).to_have_text('80 饭票')
+        reset_page.get_by_role('button', name='我的订单', exact=True).click()
+        expect(reset_page.locator('.order-pagination')).to_have_attribute('data-total', '21')
+    finally:
+        recovery.close()
 
 
 def run():
@@ -37,6 +193,9 @@ def run():
                 chef.get_by_label('账号', exact=True).fill('chef')
                 chef.get_by_label('密码', exact=True).fill('browser-test-pass')
                 chef.get_by_role('button', name='登录小饭馆').click()
+                expect(chef.get_by_role('heading', name='厨房订单', exact=True)).to_be_visible()
+                expect(chef.get_by_role('button', name='今日菜单', exact=True)).to_have_count(0)
+                expect(chef.get_by_role('button', name='我的订单', exact=True)).to_have_count(0)
                 chef.get_by_role('button', name='操作记录', exact=True).click()
                 expect(chef.locator('.audit-empty')).to_be_visible()
                 chef.get_by_role('button', name='管理菜单', exact=True).click()
@@ -52,11 +211,12 @@ def run():
                 chef.get_by_role('button', name='保存菜品', exact=True).click()
                 expect(chef.locator('dialog')).not_to_be_visible()
                 expect(chef.get_by_role('heading', name='番茄炒鸡蛋')).to_be_visible()
+                expect(chef.locator('button[data-action=plus], .cartbar')).to_have_count(0)
                 chef.get_by_role('button', name='家庭成员', exact=True).click()
                 chef.get_by_role('button', name='生成邀请码', exact=True).click()
                 invite = chef.locator('.link').inner_text()
                 code = chef.locator('#invite-code').input_value()
-                assert len(code) == 12
+                assert len(code) == 12 and code in invite
                 chef.get_by_role('button', name='关闭', exact=True).click()
                 mobile = browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
                 member = mobile.new_page()
@@ -65,8 +225,15 @@ def run():
                 member.get_by_role('button', name='收到邀请？加入家庭', exact=True).click()
                 member.get_by_label('邀请码', exact=True).fill(code.lower())
                 member.get_by_label('你的昵称', exact=True).fill('小饭友')
-                member.get_by_label('账号', exact=True).fill('family')
+                member.get_by_label('账号', exact=True).fill(' ＣＨＥＦ ')
                 member.locator('input[name=password]').fill('member-test-pass')
+                member.get_by_role('button', name='加入家庭', exact=True).click()
+                expect(member.locator('#auth-form .inline-error')).to_contain_text('账号已存在')
+                member.get_by_label('账号', exact=True).fill('family')
+                member.get_by_label('你的昵称', exact=True).fill(' 大厨 ')
+                member.get_by_role('button', name='加入家庭', exact=True).click()
+                expect(member.locator('#auth-form .inline-error')).to_contain_text('昵称已存在')
+                member.get_by_label('你的昵称', exact=True).fill('小饭友')
                 member.get_by_role('button', name='加入家庭', exact=True).click()
                 expect(member.get_by_role('heading', name='今天想吃什么？')).to_be_visible()
                 chef.get_by_role('button', name='家庭成员', exact=True).click()
@@ -257,9 +424,12 @@ def run():
                 expect(chef.get_by_role('heading',name='确认收到小饭友的转账',exact=True)).to_have_count(2)
                 expect(chef.get_by_role('heading',name='已向小饭友退还现金',exact=True)).to_have_count(1)
                 assert all('饭票' not in text for text in chef.locator('.audit-amount').all_text_contents())
+                verify_receipt_correction(chef, member, bill, artifacts)
+                verify_pagination(chef, member, url, family, bill, artifacts)
+                verify_member_password_reset(browser, chef, member, url, family, errors)
                 assert not errors, errors
                 browser.close()
-                print('Browser PASS: daily income, manual payments, new unpaid orders, cash refunds, date switching, five dish categories, category editing/filtering, cross-category cart and refund, readable audit timeline, category filters, desktop/mobile audit layout, code-based invitation, code copying/revocation, member orders/ledger, image upload, points, mobile checkout, kitchen workflow, cancellation/refund, ledger, no JS errors or mobile overflow.')
+                print('Browser PASS: member password recovery and session invalidation, admin ordering restrictions, unique accounts and nicknames, payment reversal and re-entry, 10-row pagination across four views, daily billing, menu categories, audit, invites, members, points, checkout and refunds, no JS errors or mobile overflow.')
         finally:
             server.shutdown()
             thread.join(timeout=5)

@@ -19,13 +19,19 @@ function auditEntry(record, people) {
       return {type:'orders', title:titles[detail.status] || '更新了订单状态', detail:detail.reason || '已同步更新订单进度', reference:detail.order ? `订单 #${String(detail.order).padStart(4,'0')}` : '订单处理', tag:labels[detail.status] || '订单处理'};
     }
     case '确认现金收款':
-      return {type:'cash', title:`确认收到${memberName}的转账`, detail:detail.reason || `${detail.date || ''} 的点餐账单已支付`, amount:`¥${detail.amount}`, tag:'收款记账'};
+      return {type:'cash', title:`确认收到${memberName}的转账`, detail:detail.reason || `${detail.date || ''} 的点餐账单已支付`, reference:detail.receipt ? `收款 #${detail.receipt}` : '', amount:`¥${detail.amount}`, tag:'收款记账'};
+    case '撤销收款':
+      return {type:'cash', title:`撤销了${memberName}的收款记录`, detail:detail.reason, reference:`收款 #${detail.receipt} · 更正原收款日的金额`, amount:`¥${detail.amount}`, negative:true, tag:'撤销收款'};
     case '确认现金退款':
       return {type:'cash', title:`已向${memberName}退还现金`, detail:detail.reason || '已确认退还取消订单的现金', amount:`−¥${detail.amount}`, negative:true, tag:'退款记账'};
     case '创建邀请':
       return {type:'invites', title:'生成了一个邀请码', detail:`邀请家人和朋友入座，有效期 ${detail.expires_in_days || 7} 天`, tag:'邀请成员'};
     case '停用邀请码':
       return {type:'invites', title:'停用了一个邀请码', detail:'该邀请码已不能用于加入，已加入的成员不受影响', reference:detail.token ? `邀请码 ${detail.token}` : '', tag:'邀请管理'};
+    case '生成密码重置码':
+      return {type:'account', title:`为${memberName}生成了重置码`, detail:'重置码有效期为 15 分钟，成员可用它设置新密码。', tag:'账号管理'};
+    case '重置成员密码':
+      return {type:'account', title:`${memberName}已重置密码`, detail:'该账号原有的登录已失效。', tag:'账号管理'};
     default:
       return {type:'other', title:record.action || '完成了一次操作', detail:'操作已记录', tag:'其他操作'};
   }
@@ -38,6 +44,7 @@ function auditIcon(type) {
     cash:'<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18m-5 5h2"/>',
     points:'<path d="M3 7h18v4a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4V7zM15 8v2m0 3v1m0 3v1"/>',
     invites:'<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m3-11v6m-3-3h6"/>',
+    account:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>',
     other:'<path d="M4 12h4l3-7 3 14 3-7h3"/>'
   };
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[type] || paths.other}</svg>`;
@@ -55,7 +62,7 @@ function renderAudit(records, people, filter) {
   yesterdayDate.setDate(now.getDate() - 1);
   const yesterday = dateKey(yesterdayDate);
   const entries = records.map(record => ({...record, view:auditEntry(record, people), date:auditDate(record.created)}));
-  const categories = [['all','全部记录'],['menu','菜单'],['orders','订单'],['points','饭票'],['invites','邀请'],['cash','收退款']];
+  const categories = [['all','全部记录'],['menu','菜单'],['orders','订单'],['points','饭票'],['invites','邀请'],['cash','收退款'],['account','账号']];
   const selected = entries.filter(entry => filter === 'all' || entry.view.type === filter);
   const groups = new Map();
   for (const entry of selected) {

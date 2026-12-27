@@ -215,8 +215,10 @@ def run(options):
                     else:
                         admin.post(f'/orders/{oid}/status',{'status':'accepted'})
                         admin.post(f'/orders/{oid}/status',{'status':'cancelled','reason':'已接单后取消，不恢复食材份数'})
-                    own_orders = member.get('/orders?all=1')
-                    assert all(o['user_id'] == i+2 for o in own_orders)
+                    own_orders = member.get('/orders?all=1&page=1')
+                    assert own_orders['total'] == turn + 1
+                    assert len(own_orders['orders']) == min(turn+1, 10)
+                    assert all(order['user_id'] == i+2 for order in own_orders['orders'])
                     member.get('/ledger')
                     member.get('/dishes')
             batch(range(options.members), member_work)
@@ -322,15 +324,24 @@ def run(options):
                     page.get_by_label('账号',exact=True).fill('chef')
                     page.get_by_label('密码',exact=True).fill(password)
                     page.get_by_role('button',name='登录小饭馆',exact=True).click()
-                    expect(page.get_by_role('heading',name='今天想吃什么？',exact=True)).to_be_visible()
+                    expect(page.get_by_role('heading',name='厨房订单',exact=True)).to_be_visible()
                     timings = {}
-                    for name,selector,count in [('家庭成员','.member-card',options.members+2),('我的饭票','.billing-member',options.members+2),('厨房订单','main article.panel',consistency['counts']['orders'])]:
+                    order_count = consistency['counts']['orders']
+                    for name,selector,count in [('家庭成员','.member-card',options.members+2),('我的饭票','.billing-member',options.members+1),('厨房订单','main article.panel',min(10,order_count))]:
                         tick = time.perf_counter()
                         page.get_by_role('button',name=name,exact=True).click()
                         expect(page.locator(selector)).to_have_count(count,timeout=15000)
                         timings[name] = round((time.perf_counter()-tick)*1000,2)
+                    pagination = page.locator('main .order-pagination')
+                    expect(pagination).to_have_attribute('data-total', str(order_count))
+                    pages = (order_count+9)//10
+                    expect(pagination).to_have_attribute('data-pages', str(pages))
+                    if pages>1:
+                        pagination.get_by_role('button',name='下一页',exact=True).click()
+                        expect(pagination).to_have_attribute('data-page','2')
+                        expect(page.locator('main article.panel')).to_have_count(min(10,order_count-10))
                     page.get_by_role('button',name='我的饭票',exact=True).click()
-                    expect(page.locator('.billing-member')).to_have_count(options.members+2)
+                    expect(page.locator('.billing-member')).to_have_count(options.members+1)
                     page.set_viewport_size({'width':390,'height':844})
                     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                     page.screenshot(path=str(output.with_suffix('.png')))
