@@ -16,10 +16,11 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE = Path(__file__).resolve().parent
+DISH_CATEGORIES = ('荤菜', '素菜', '饮料', '汤类', '大餐')
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, nickname TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0));
 CREATE TABLE IF NOT EXISTS invites(token TEXT PRIMARY KEY, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS dishes(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', price INTEGER NOT NULL CHECK(price>0), stock INTEGER NOT NULL CHECK(stock>=0), active INTEGER NOT NULL DEFAULT 1, image TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL DEFAULT '🍲');
+CREATE TABLE IF NOT EXISTS dishes(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', price INTEGER NOT NULL CHECK(price>0), stock INTEGER NOT NULL CHECK(stock>=0), active INTEGER NOT NULL DEFAULT 1, image TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL DEFAULT '🍲', category TEXT NOT NULL DEFAULT '未分类' CHECK(category IN ('荤菜','素菜','饮料','汤类','大餐','未分类')));
 CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), status TEXT NOT NULL DEFAULT 'pending', total INTEGER NOT NULL, note TEXT NOT NULL, items TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, history TEXT NOT NULL DEFAULT '[]', request_key TEXT NOT NULL, UNIQUE(user_id,request_key));
 CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), delta INTEGER NOT NULL, before_balance INTEGER NOT NULL, after_balance INTEGER NOT NULL, reason TEXT NOT NULL, actor INTEGER NOT NULL REFERENCES users(id), order_id INTEGER REFERENCES orders(id), created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS adjustments(actor INTEGER NOT NULL, request_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(actor,request_key));
@@ -70,6 +71,21 @@ def create_app(config=None):
         db().execute('PRAGMA journal_mode=WAL')
         db().executescript(SCHEMA)
         db().commit()
+        # Serialize startup migrations so multiple workers can safely upgrade old data.
+        conn = db()
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            if conn.execute('PRAGMA user_version').fetchone()[0] < 1:
+                columns = {row['name'] for row in conn.execute('PRAGMA table_info(dishes)')}
+                if 'category' not in columns:
+                    conn.execute("ALTER TABLE dishes ADD COLUMN category TEXT NOT NULL DEFAULT '未分类' CHECK(category IN ('荤菜','素菜','饮料','汤类','大餐','未分类'))")
+                for name, category in [('番茄炒鸡蛋', '素菜'), ('红烧肉', '荤菜'), ('蒜蓉西兰花', '素菜'), ('玉米排骨汤', '汤类')]:
+                    conn.execute("UPDATE dishes SET category=? WHERE name=? AND category='未分类'", (category, name))
+                conn.execute('PRAGMA user_version=1')
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     @contextmanager
     def transaction():
@@ -218,8 +234,17 @@ def create_app(config=None):
     @app.get('/api/dishes')
     @auth()
     def dishes():
-        clause = '' if g.user['role'] == 'admin' and request.args.get('all') == '1' else 'WHERE active=1'
-        return jsonify([dict(r) for r in db().execute(f'SELECT * FROM dishes {clause} ORDER BY id DESC')])
+        conditions, args = [], []
+        if not (g.user['role'] == 'admin' and request.args.get('all') == '1'):
+            conditions.append('active=1')
+        if 'category' in request.args:
+            category = request.args['category']
+            if category not in (*DISH_CATEGORIES, '未分类'):
+                fail('无效的菜品分类')
+            conditions.append('category=?')
+            args.append(category)
+        clause = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+        return jsonify([dict(r) for r in db().execute('SELECT * FROM dishes' + clause + ' ORDER BY id DESC', args)])
 
     @app.post('/api/admin/dishes')
     @auth(True)
@@ -230,14 +255,21 @@ def create_app(config=None):
                   integer(b.get('active'), '上架状态', 0, 1), text(b.get('image', ''), '图片', 120, False), text(b.get('emoji', '🍲'), '图标', 8))
         if values[5] and (not values[5].startswith('/uploads/') or not (data / 'uploads' / Path(values[5]).name).is_file()):
             fail('请先上传有效图片')
+        if 'category' in b and b['category'] not in DISH_CATEGORIES:
+            fail('请选择荤菜、素菜、饮料、汤类或大餐')
         with transaction():
             if b.get('id') is not None:
                 did = integer(b['id'], '菜品编号', 1)
-                if db().execute('UPDATE dishes SET name=?,description=?,price=?,stock=?,active=?,image=?,emoji=? WHERE id=?', (*values, did)).rowcount == 0:
+                original = db().execute('SELECT category FROM dishes WHERE id=?', (did,)).fetchone()
+                if not original:
                     fail('菜品不存在', 404)
+                category = b.get('category', original['category'])
+                db().execute('UPDATE dishes SET name=?,description=?,price=?,stock=?,active=?,image=?,emoji=?,category=? WHERE id=?', (*values, category, did))
             else:
-                did = db().execute('INSERT INTO dishes(name,description,price,stock,active,image,emoji) VALUES(?,?,?,?,?,?,?)', values).lastrowid
-            audit('保存菜品', {'id': did, 'name': values[0]})
+                # Older clients can still save dishes; the new UI always asks for a category.
+                category = b.get('category', '未分类')
+                did = db().execute('INSERT INTO dishes(name,description,price,stock,active,image,emoji,category) VALUES(?,?,?,?,?,?,?,?)', (*values, category)).lastrowid
+            audit('保存菜品', {'id': did, 'name': values[0], 'category': category})
         return jsonify(id=did)
 
     @app.post('/api/admin/upload')
@@ -459,11 +491,11 @@ def create_app(config=None):
     def seed():
         if db().execute('SELECT 1 FROM dishes').fetchone():
             raise click.ClickException('菜单非空，未添加示例')
-        db().executemany('INSERT INTO dishes(name,description,price,stock,emoji) VALUES(?,?,?,?,?)', [
-            ('番茄炒鸡蛋', '酸甜的番茄，裹着蓬松的鸡蛋。家的味道。', 15, 6, '🍅'),
-            ('红烧肉', '小火慢炖，浓油赤酱，记得多盛一碗饭。', 30, 4, '🥘'),
-            ('蒜蓉西兰花', '清清爽爽的一盘绿意，今天也要好好吃蔬菜。', 12, 5, '🥦'),
-            ('玉米排骨汤', '热乎乎的汤，甜甜的玉米，慢慢喝。', 20, 4, '🍲')])
+        db().executemany('INSERT INTO dishes(name,description,price,stock,emoji,category) VALUES(?,?,?,?,?,?)', [
+            ('番茄炒鸡蛋', '酸甜的番茄，裹着蓬松的鸡蛋。家的味道。', 15, 6, '🍅', '素菜'),
+            ('红烧肉', '小火慢炖，浓油赤酱，记得多盛一碗饭。', 30, 4, '🥘', '荤菜'),
+            ('蒜蓉西兰花', '清清爽爽的一盘绿意，今天也要好好吃蔬菜。', 12, 5, '🥦', '素菜'),
+            ('玉米排骨汤', '热乎乎的汤，甜甜的玉米，慢慢喝。', 20, 4, '🍲', '汤类')])
         db().commit()
         click.echo('已添加 4 道示例菜品，可在管理端修改')
 

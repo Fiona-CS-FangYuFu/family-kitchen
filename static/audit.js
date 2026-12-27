@@ -9,7 +9,7 @@ function auditEntry(record, people) {
   const memberName = member?.nickname || '这位成员';
   switch (record.action) {
     case '保存菜品':
-      return {type:'menu', title:'更新了菜单', detail:detail.name ? `保存菜品「${detail.name}」` : '保存了菜品信息', tag:'菜单管理'};
+      return {type:'menu', title:'更新了菜单', detail:detail.name ? `保存菜品「${detail.name}」${detail.category ? ' · '+detail.category : ''}` : '保存了菜品信息', tag:'菜单管理'};
     case '调整积分': {
       const delta = Number.isFinite(detail.delta) ? detail.delta : 0;
       return {type:'points', title:`为${memberName}${delta < 0 ? '扣回' : '发放'}饭票`, detail:detail.reason || '调整了成员的饭票余额', amount:`${delta > 0 ? '+' : ''}${delta}`, negative:delta < 0, tag:'饭票调整'};

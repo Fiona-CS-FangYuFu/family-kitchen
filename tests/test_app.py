@@ -256,3 +256,74 @@ def test_admin_member_orders_are_filtered_and_private(app):
     assert bob.get('/api/orders?all=1&user_id=2').status_code == 403
     assert chef.get('/api/ledger?user_id=2').json[0]['after_balance'] == 80
     assert all(o['user_id'] == 2 for o in alice.get('/api/orders?all=1').json)
+
+
+def test_dish_categories_save_filter_and_cross_category_order(app):
+    from app import DISH_CATEGORIES
+    chef, member = login(app), login(app, 'alice')
+    assert post(chef, '/admin/points', {'user_id': 2, 'delta': 100, 'reason': '分类点单', 'request_key': 'categories'}).status_code == 200
+    ids = []
+    for category in DISH_CATEGORIES:
+        payload = {'name': category + '菜品', 'price': 10, 'stock': 2, 'active': 1, 'category': category}
+        response = post(chef, '/admin/dishes', payload)
+        assert response.status_code == 200
+        ids.append(response.json['id'])
+        listed = member.get('/api/dishes', query_string={'category': category}).json
+        assert len(listed) == 1 and listed[0]['category'] == category
+    assert post(chef, '/admin/dishes', {'name': '下架饮料', 'price': 5, 'stock': 1, 'active': 0, 'category': '饮料'}).status_code == 200
+    assert len(member.get('/api/dishes', query_string={'category': '饮料', 'all': 1}).json) == 1
+    assert len(chef.get('/api/dishes', query_string={'category': '饮料', 'all': 1}).json) == 2
+    assert member.get('/api/dishes', query_string={'category': '非法分类'}).status_code == 400
+    assert post(chef, '/admin/dishes', {'name': '错误菜品', 'price': 10, 'stock': 2, 'active': 1, 'category': '非法分类'}).status_code == 400
+    assert post(member, '/admin/dishes', {'name': '越权菜品', 'price': 10, 'stock': 2, 'active': 1, 'category': '大餐'}).status_code == 403
+    order = post(member, '/orders', {'request_key': 'mixed-categories', 'items': [{'id': did, 'price': 10, 'quantity': 1} for did in ids]})
+    assert order.status_code == 200 and balance(member) == 50
+    assert len(member.get('/api/orders').json[0]['items']) == 5
+    for dish in member.get('/api/dishes').json:
+        assert dish['stock'] == 1
+    assert post(chef, '/admin/dishes', {'id': ids[0], 'name': '改到大餐', 'price': 15, 'stock': 1, 'active': 1, 'category': '大餐'}).status_code == 200
+    assert len(member.get('/api/dishes', query_string={'category': '荤菜'}).json) == 0
+    assert len(member.get('/api/dishes', query_string={'category': '大餐'}).json) == 2
+    assert member.get('/api/orders').json[0]['items'][0]['name'] == '荤菜菜品'
+    assert balance(member) == 50
+
+
+def test_old_clients_preserve_category(app):
+    chef = login(app)
+    payload = {'name': '火锅', 'price': 40, 'stock': 2, 'active': 1, 'category': '大餐'}
+    did = post(chef, '/admin/dishes', payload).json['id']
+    old_payload = {k: v for k, v in payload.items() if k != 'category'}
+    assert post(chef, '/admin/dishes', {**old_payload, 'id': did, 'price': 45}).status_code == 200
+    assert chef.get('/api/dishes').json[0]['category'] == '大餐'
+    legacy = post(chef, '/admin/dishes', old_payload)
+    assert legacy.status_code == 200
+    assert chef.get('/api/dishes').json[0]['category'] == '未分类'
+
+
+def test_category_migration_preserves_legacy_data_and_is_repeatable(tmp_path):
+    import json
+    from app import SCHEMA
+    directory = tmp_path / 'legacy'
+    directory.mkdir()
+    path = directory / 'kitchen.sqlite3'
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE dishes(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', price INTEGER NOT NULL CHECK(price>0), stock INTEGER NOT NULL CHECK(stock>=0), active INTEGER NOT NULL DEFAULT 1, image TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL DEFAULT '🍲')")
+        db.executescript(SCHEMA)
+        db.execute("INSERT INTO users(id,username,nickname,password,balance) VALUES(1,'legacy','家人','stored-hash',73)")
+        db.execute("INSERT INTO dishes(id,name,price,stock) VALUES(7,'拿手菜',27,12)")
+        db.execute("INSERT INTO dishes(id,name,price,stock) VALUES(8,'红烧肉',30,2)")
+        snapshot = json.dumps([{'id': 7, 'name': '拿手菜', 'price': 27, 'quantity': 1}])
+        db.execute("INSERT INTO orders(user_id,total,note,items,request_key,status) VALUES(1,27,'少盐',?,'legacy-order','completed')", (snapshot,))
+    config = {'TESTING': True, 'DATA_DIR': str(directory), 'DATABASE': str(path)}
+    create_app(config)
+    with sqlite3.connect(path) as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 1
+        assert db.execute('SELECT name,price,stock,category FROM dishes WHERE id=7').fetchone() == ('拿手菜', 27, 12, '未分类')
+        assert db.execute('SELECT category FROM dishes WHERE id=8').fetchone()[0] == '荤菜'
+        assert db.execute('SELECT balance,password FROM users WHERE id=1').fetchone() == (73, 'stored-hash')
+        assert db.execute('SELECT total,items,status FROM orders').fetchone() == (27, snapshot, 'completed')
+        db.execute("UPDATE dishes SET category='大餐' WHERE id=8")
+    create_app(config)
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT category FROM dishes WHERE id=8').fetchone()[0] == '大餐'
+        assert db.execute('SELECT COUNT(*) FROM orders').fetchone()[0] == 1
