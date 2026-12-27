@@ -1,0 +1,432 @@
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import time
+import tempfile
+from contextlib import contextmanager
+from functools import wraps
+from pathlib import Path
+
+import click
+from flask import Flask, abort, g, jsonify, render_template, request, session, send_from_directory
+from PIL import Image, UnidentifiedImageError
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
+
+BASE = Path(__file__).resolve().parent
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, nickname TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0));
+CREATE TABLE IF NOT EXISTS invites(token TEXT PRIMARY KEY, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS dishes(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', price INTEGER NOT NULL CHECK(price>0), stock INTEGER NOT NULL CHECK(stock>=0), active INTEGER NOT NULL DEFAULT 1, image TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL DEFAULT '🍲');
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), status TEXT NOT NULL DEFAULT 'pending', total INTEGER NOT NULL, note TEXT NOT NULL, items TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, history TEXT NOT NULL DEFAULT '[]', request_key TEXT NOT NULL, UNIQUE(user_id,request_key));
+CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), delta INTEGER NOT NULL, before_balance INTEGER NOT NULL, after_balance INTEGER NOT NULL, reason TEXT NOT NULL, actor INTEGER NOT NULL REFERENCES users(id), order_id INTEGER REFERENCES orders(id), created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS adjustments(actor INTEGER NOT NULL, request_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(actor,request_key));
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS login_attempts(key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires INTEGER NOT NULL);
+'''
+
+
+def create_app(config=None):
+    app = Flask(__name__)
+    data = Path(os.environ.get('DATA_DIR', BASE / 'data'))
+    app.config.update(DATA_DIR=str(data), DATABASE=str(data / 'kitchen.sqlite3'), MAX_CONTENT_LENGTH=5 * 1024 * 1024,
+                      SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
+                      SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE') == '1', PERMANENT_SESSION_LIFETIME=604800)
+    if config:
+        app.config.update(config)
+    data = Path(app.config['DATA_DIR'])
+    data.mkdir(parents=True, exist_ok=True)
+    (data / 'uploads').mkdir(exist_ok=True)
+    secret_path = data / '.session-secret'
+    secret = os.environ.get('SECRET_KEY')
+    if not secret:
+        # Publish a fully written key atomically, including when workers start together.
+        if not secret_path.exists():
+            with tempfile.NamedTemporaryFile(mode='w', dir=data) as temporary:
+                temporary.write(secrets.token_hex(32))
+                temporary.flush()
+                try:
+                    os.link(temporary.name, secret_path)
+                except FileExistsError:
+                    pass
+        secret = secret_path.read_text().strip()
+    app.secret_key = secret
+
+    def db():
+        if 'db' not in g:
+            g.db = sqlite3.connect(app.config['DATABASE'], timeout=15)
+            g.db.row_factory = sqlite3.Row
+            g.db.execute('PRAGMA foreign_keys=ON')
+        return g.db
+
+    @app.teardown_appcontext
+    def close_db(error):
+        if 'db' in g:
+            g.db.close()
+
+    with app.app_context():
+        db().execute('PRAGMA journal_mode=WAL')
+        db().executescript(SCHEMA)
+        db().commit()
+
+    @contextmanager
+    def transaction():
+        conn = db()
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def fail(message, code=400):
+        abort(code, description=message)
+
+    def text(value, label, maximum=200, required=True):
+        if not isinstance(value, str) or len(value.strip()) > maximum or (required and not value.strip()):
+            fail(f'{label}不能为空且不能超过 {maximum} 个字符')
+        return value.strip()
+
+    def integer(value, label, minimum=0, maximum=1000000):
+        if type(value) is not int or not minimum <= value <= maximum:
+            fail(f'{label}必须是 {minimum} 到 {maximum} 的整数')
+        return value
+
+    def body():
+        value = request.get_json(silent=True)
+        if not isinstance(value, dict):
+            fail('请求格式不正确')
+        return value
+
+    def key(value):
+        return text(value, '操作标识', 100)
+
+    def audit(action, detail):
+        db().execute('INSERT INTO audit(actor,action,detail) VALUES(?,?,?)', (g.user['id'], action, json.dumps(detail, ensure_ascii=False)))
+
+    def move(uid, delta, reason, actor, oid=None):
+        before = db().execute('SELECT balance FROM users WHERE id=?', (uid,)).fetchone()
+        if not before:
+            fail('成员不存在', 404)
+        after = before['balance'] + delta
+        if after < 0:
+            fail('饭票余额不足')
+        db().execute('UPDATE users SET balance=? WHERE id=?', (after, uid))
+        db().execute('INSERT INTO ledger(user_id,delta,before_balance,after_balance,reason,actor,order_id) VALUES(?,?,?,?,?,?,?)',
+                     (uid, delta, before['balance'], after, reason, actor, oid))
+
+    def auth(admin=False):
+        def decorate(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                if not g.user:
+                    fail('请先登录', 401)
+                if admin and g.user['role'] != 'admin':
+                    fail('仅管理员可以操作', 403)
+                return fn(*args, **kwargs)
+            return wrapped
+        return decorate
+
+    @app.before_request
+    def before():
+        g.user = db().execute('SELECT id,username,nickname,role,balance FROM users WHERE id=?', (session.get('uid'),)).fetchone()
+        if request.path.startswith('/api/') and request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            expected = session.get('csrf')
+            if not expected or not secrets.compare_digest(request.headers.get('X-CSRF-Token', ''), expected):
+                fail('页面已过期，请刷新后重试', 403)
+
+    @app.after_request
+    def headers(response):
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Referrer-Policy'] = 'same-origin'
+        response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        if request.path.startswith('/api/'):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.errorhandler(HTTPException)
+    def error(exc):
+        return jsonify(error=exc.description), exc.code
+
+    @app.route('/')
+    def index():
+        return render_template('index.html')
+
+    @app.get('/api/session')
+    def current():
+        session.setdefault('csrf', secrets.token_hex(24))
+        return jsonify(user=dict(g.user) if g.user else None, csrf=session['csrf'])
+
+    @app.post('/api/login')
+    def login():
+        b = body()
+        username = text(b.get('username'), '账号', 40)
+        password = text(b.get('password'), '密码', 128)
+        attempt_key = hashlib.sha256((request.remote_addr + ':' + username).encode()).hexdigest()
+        with transaction():
+            db().execute('DELETE FROM login_attempts WHERE expires < ?', (int(time.time()),))
+            attempt = db().execute('SELECT count FROM login_attempts WHERE key=?', (attempt_key,)).fetchone()
+            if attempt and attempt['count'] >= 10:
+                fail('登录失败次数过多，请在 15 分钟后重试', 429)
+            u = db().execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+            valid = u and check_password_hash(u['password'], password)
+            if not valid:
+                db().execute('INSERT INTO login_attempts VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1', (attempt_key, int(time.time()) + 900))
+            else:
+                db().execute('DELETE FROM login_attempts WHERE key=?', (attempt_key,))
+        if not valid:
+            fail('账号或密码不正确', 401)
+        session.clear()
+        session.update(uid=u['id'], csrf=secrets.token_hex(24))
+        session.permanent = True
+        return jsonify(ok=True)
+
+    @app.post('/api/logout')
+    def logout():
+        session.clear()
+        return jsonify(ok=True)
+
+    @app.post('/api/join')
+    def join():
+        b = body()
+        username = text(b.get('username'), '账号', 40)
+        nickname = text(b.get('nickname'), '昵称', 30)
+        password = text(b.get('password'), '密码', 128)
+        if len(password) < 10:
+            fail('密码至少需要 10 个字符')
+        token = text(b.get('token'), '邀请码', 100)
+        hashed = generate_password_hash(password, method='pbkdf2:sha256:1000000')
+        with transaction():
+            invite = db().execute('SELECT * FROM invites WHERE token=? AND used=0 AND expires>?', (token, int(time.time()))).fetchone()
+            if not invite:
+                fail('邀请码无效、已使用或已过期')
+            if db().execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone():
+                fail('账号已存在')
+            uid = db().execute('INSERT INTO users(username,nickname,password) VALUES(?,?,?)', (username, nickname, hashed)).lastrowid
+            db().execute('UPDATE invites SET used=1 WHERE token=?', (token,))
+        session.clear()
+        session.update(uid=uid, csrf=secrets.token_hex(24))
+        session.permanent = True
+        return jsonify(ok=True)
+
+    @app.get('/api/dishes')
+    @auth()
+    def dishes():
+        clause = '' if g.user['role'] == 'admin' and request.args.get('all') == '1' else 'WHERE active=1'
+        return jsonify([dict(r) for r in db().execute(f'SELECT * FROM dishes {clause} ORDER BY id DESC')])
+
+    @app.post('/api/admin/dishes')
+    @auth(True)
+    def save_dish():
+        b = body()
+        values = (text(b.get('name'), '菜名', 60), text(b.get('description', ''), '描述', 300, False),
+                  integer(b.get('price'), '价格', 1, 10000), integer(b.get('stock'), '份数', 0, 10000),
+                  integer(b.get('active'), '上架状态', 0, 1), text(b.get('image', ''), '图片', 120, False), text(b.get('emoji', '🍲'), '图标', 8))
+        if values[5] and (not values[5].startswith('/uploads/') or not (data / 'uploads' / Path(values[5]).name).is_file()):
+            fail('请先上传有效图片')
+        with transaction():
+            if b.get('id') is not None:
+                did = integer(b['id'], '菜品编号', 1)
+                if db().execute('UPDATE dishes SET name=?,description=?,price=?,stock=?,active=?,image=?,emoji=? WHERE id=?', (*values, did)).rowcount == 0:
+                    fail('菜品不存在', 404)
+            else:
+                did = db().execute('INSERT INTO dishes(name,description,price,stock,active,image,emoji) VALUES(?,?,?,?,?,?,?)', values).lastrowid
+            audit('保存菜品', {'id': did, 'name': values[0]})
+        return jsonify(id=did)
+
+    @app.post('/api/admin/upload')
+    @auth(True)
+    def upload():
+        file = request.files.get('file')
+        if not file:
+            fail('请选择图片')
+        try:
+            with Image.open(file.stream) as im:
+                if im.format not in ('JPEG', 'PNG', 'WEBP') or im.width * im.height > 16000000:
+                    fail('请使用不超过 1600 万像素的 JPG、PNG 或 WebP 图片')
+                im.load()
+                im.thumbnail((1200, 1200))
+                name = secrets.token_hex(16) + '.jpg'
+                im.convert('RGB').save(data / 'uploads' / name, quality=85)
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+            fail('图片文件无效')
+        return jsonify(url='/uploads/' + name)
+
+    @app.get('/uploads/<name>')
+    @auth()
+    def uploaded(name):
+        return send_from_directory(data / 'uploads', name)
+
+    @app.get('/api/orders')
+    @auth()
+    def orders():
+        all_orders = g.user['role'] == 'admin' and request.args.get('all') == '1'
+        sql = 'SELECT o.*,u.nickname FROM orders o JOIN users u ON u.id=o.user_id'
+        args = () if all_orders else (g.user['id'],)
+        if not all_orders:
+            sql += ' WHERE user_id=?'
+        rows = db().execute(sql + " ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, o.id DESC", args)
+        result = []
+        for row in rows:
+            item = dict(row)
+            item['items'] = json.loads(item['items'])
+            item['history'] = json.loads(item['history'])
+            result.append(item)
+        return jsonify(result)
+
+    @app.post('/api/orders')
+    @auth()
+    def order():
+        b = body()
+        rk = key(b.get('request_key'))
+        note = text(b.get('note', ''), '备注', 300, False)
+        raw = b.get('items')
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 50:
+            fail('请选择 1 到 50 种菜品')
+        with transaction():
+            prior = db().execute('SELECT id FROM orders WHERE user_id=? AND request_key=?', (g.user['id'], rk)).fetchone()
+            if prior:
+                return jsonify(id=prior['id'])
+            items, total, seen = [], 0, set()
+            for item in raw:
+                if not isinstance(item, dict):
+                    fail('菜品格式错误')
+                did = integer(item.get('id'), '菜品编号', 1)
+                qty = integer(item.get('quantity'), '数量', 1, 100)
+                if did in seen:
+                    fail('菜品重复，请合并数量')
+                seen.add(did)
+                d = db().execute('SELECT * FROM dishes WHERE id=?', (did,)).fetchone()
+                if not d or not d['active']:
+                    fail('菜品已下架，请刷新菜单', 409)
+                if item.get('price') != d['price']:
+                    fail('菜品价格发生变化，请刷新菜单并重新确认', 409)
+                if d['stock'] < qty:
+                    fail(f'{d["name"]}份数不足，请刷新菜单', 409)
+                total += d['price'] * qty
+                items.append(dict(id=did, name=d['name'], price=d['price'], quantity=qty))
+            history = json.dumps([{'status': 'pending', 'time': int(time.time())}])
+            oid = db().execute('INSERT INTO orders(user_id,total,note,items,request_key,history) VALUES(?,?,?,?,?,?)',
+                               (g.user['id'], total, note, json.dumps(items, ensure_ascii=False), rk, history)).lastrowid
+            move(g.user['id'], -total, '点餐消费', g.user['id'], oid)
+            for item in items:
+                db().execute('UPDATE dishes SET stock=stock-? WHERE id=?', (item['quantity'], item['id']))
+        return jsonify(id=oid)
+
+    @app.post('/api/orders/<int:oid>/status')
+    @auth()
+    def status(oid):
+        b = body()
+        target = b.get('status')
+        reason = text(b.get('reason', ''), '原因', 200, False)
+        with transaction():
+            o = db().execute('SELECT * FROM orders WHERE id=?', (oid,)).fetchone()
+            if not o or (g.user['role'] != 'admin' and o['user_id'] != g.user['id']):
+                fail('订单不存在', 404)
+            admin = g.user['role'] == 'admin'
+            if not admin and (target != 'cancelled' or o['status'] not in ('pending', 'cancelled')):
+                fail('只能取消尚未接单的自己的订单', 403)
+            if target == o['status']:
+                return jsonify(ok=True)
+            allowed = {'pending': ['accepted', 'cancelled', 'rejected'], 'accepted': ['cooking', 'cancelled'], 'cooking': ['completed', 'cancelled']}
+            if target not in allowed.get(o['status'], []):
+                fail('不允许的订单状态变化', 409)
+            if admin and target in ('cancelled', 'rejected') and not reason:
+                fail('请填写取消或拒单原因')
+            if target in ('cancelled', 'rejected'):
+                move(o['user_id'], o['total'], reason or '取消订单退回', g.user['id'], oid)
+                if o['status'] == 'pending':
+                    for item in json.loads(o['items']):
+                        db().execute('UPDATE dishes SET stock=stock+? WHERE id=?', (item['quantity'], item['id']))
+            history = json.loads(o['history']) + [{'status': target, 'time': int(time.time())}]
+            db().execute('UPDATE orders SET status=?,reason=?,history=?,updated=CURRENT_TIMESTAMP WHERE id=?', (target, reason, json.dumps(history), oid))
+            audit('订单状态变更', {'order': oid, 'status': target, 'reason': reason})
+        return jsonify(ok=True)
+
+    @app.get('/api/ledger')
+    @auth()
+    def ledger():
+        uid = g.user['id']
+        if 'user_id' in request.args:
+            if g.user['role'] != 'admin':
+                fail('无权查看其他成员记录', 403)
+            try:
+                uid = int(request.args['user_id'])
+            except ValueError:
+                fail('成员编号无效')
+        return jsonify([dict(r) for r in db().execute('SELECT l.*,u.nickname AS actor_name FROM ledger l JOIN users u ON u.id=l.actor WHERE user_id=? ORDER BY l.id DESC', (uid,))])
+
+    @app.get('/api/admin/members')
+    @auth(True)
+    def members():
+        return jsonify([dict(r) for r in db().execute('SELECT id,username,nickname,role,balance FROM users ORDER BY id')])
+
+    @app.post('/api/admin/points')
+    @auth(True)
+    def points():
+        b = body()
+        uid = integer(b.get('user_id'), '成员编号', 1)
+        delta = integer(b.get('delta'), '调整数量', -100000, 100000)
+        if not delta:
+            fail('调整数量不能为 0')
+        reason = text(b.get('reason'), '原因', 200)
+        rk = key(b.get('request_key'))
+        payload = json.dumps([uid, delta, reason])
+        with transaction():
+            old = db().execute('SELECT payload FROM adjustments WHERE actor=? AND request_key=?', (g.user['id'], rk)).fetchone()
+            if old:
+                if old['payload'] != payload:
+                    fail('操作标识已使用，请刷新后重试', 409)
+                return jsonify(ok=True)
+            move(uid, delta, reason, g.user['id'])
+            db().execute('INSERT INTO adjustments VALUES(?,?,?)', (g.user['id'], rk, payload))
+            audit('调整积分', {'member': uid, 'delta': delta, 'reason': reason})
+        return jsonify(ok=True)
+
+    @app.post('/api/admin/invites')
+    @auth(True)
+    def invite():
+        token = secrets.token_urlsafe(24)
+        with transaction():
+            db().execute('INSERT INTO invites(token,expires) VALUES(?,?)', (token, int(time.time()) + 7 * 86400))
+            audit('创建邀请', {'expires_in_days': 7})
+        return jsonify(token=token)
+
+    @app.get('/api/admin/audit')
+    @auth(True)
+    def logs():
+        return jsonify([dict(r) for r in db().execute('SELECT a.*,u.nickname FROM audit a JOIN users u ON a.actor=u.id ORDER BY a.id DESC LIMIT 100')])
+
+    @app.cli.command('create-admin')
+    @click.option('--username', prompt='管理员账号')
+    @click.option('--nickname', default='大厨', prompt='昵称')
+    @click.password_option(confirmation_prompt=True)
+    def create_admin(username, nickname, password):
+        if len(password) < 10:
+            raise click.ClickException('密码至少需要 10 个字符')
+        if db().execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone():
+            raise click.ClickException('账号已存在')
+        db().execute('INSERT INTO users(username,nickname,password,role) VALUES(?,?,?,?)', (username, nickname, generate_password_hash(password, method='pbkdf2:sha256:1000000'), 'admin'))
+        db().commit()
+        click.echo('管理员已创建')
+
+    @app.cli.command('seed-menu')
+    def seed():
+        if db().execute('SELECT 1 FROM dishes').fetchone():
+            raise click.ClickException('菜单非空，未添加示例')
+        db().executemany('INSERT INTO dishes(name,description,price,stock,emoji) VALUES(?,?,?,?,?)', [
+            ('番茄炒鸡蛋', '酸甜的番茄，裹着蓬松的鸡蛋。家的味道。', 15, 6, '🍅'),
+            ('红烧肉', '小火慢炖，浓油赤酱，记得多盛一碗饭。', 30, 4, '🥘'),
+            ('蒜蓉西兰花', '清清爽爽的一盘绿意，今天也要好好吃蔬菜。', 12, 5, '🥦'),
+            ('玉米排骨汤', '热乎乎的汤，甜甜的玉米，慢慢喝。', 20, 4, '🍲')])
+        db().commit()
+        click.echo('已添加 4 道示例菜品，可在管理端修改')
+
+    return app
+
+
+if __name__ == '__main__':
+    create_app().run(host='127.0.0.1', port=int(os.environ.get('PORT', '8000')))

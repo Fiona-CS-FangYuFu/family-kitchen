@@ -27,3 +27,8 @@ __pycache__/
 *.sqlite3
 uploads/
 backups/
+
+# 私有运行数据与浏览器测试产物
+data/
+.pytest_cache/
+artifacts/

@@ -1,0 +1,20 @@
+# 替换域名和证书路径；本配置仅用于已经准备好证书的 HTTPS 站点。
+server {
+    listen 80;
+    server_name kitchen.example.com;
+    return 301 https://kitchen.example.com$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name kitchen.example.com;
+    ssl_certificate /etc/letsencrypt/live/kitchen.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/kitchen.example.com/privkey.pem;
+    client_max_body_size 5m;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}

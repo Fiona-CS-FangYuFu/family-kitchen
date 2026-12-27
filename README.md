@@ -1,14 +1,56 @@
-# 家庭小饭馆
+# 家常 · 家庭小饭馆
 
-供家人使用的手机端点餐网页：管理员发布菜单和发放积分，家庭成员用积分点菜，管理员接单做饭。
+给家人用的手机点餐网页。大厨发布菜单、发放饭票，家人用饭票下单，大厨接单做饭。积分仅用于家庭娱乐，无真实支付。
 
-## 当前状态
+第一版本地功能已实现：邀请注册和登录、菜品图片上传与管理、购物车、饭票下单、订单流转及取消退票、成员饭票管理、积分流水、管理操作记录，以及打开页面时的新订单轮询和可选声音提醒。
 
-项目处于需求确认阶段，尚未开始业务代码开发。
+## 本地运行
 
-- [第一版需求说明](docs/需求说明.md)
-- 部署方向：使用现有的自有服务器。
-- 产品形态：适配手机的网页，兼顾电脑端管理。
-- 积分仅用于家庭娱乐，不涉及现金充值、支付或提现。
+建议使用 Python 3.11 或更高版本。当前也在 macOS Python 3.9.6 环境完成测试。
 
-技术栈、服务器环境和通知渠道将在开发前确认。
+```bash
+cd /Users/ffy/Projects/family-kitchen
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/flask --app app:create_app create-admin
+.venv/bin/flask --app app:create_app seed-menu
+.venv/bin/python app.py
+```
+
+访问 http://127.0.0.1:8000 。管理员密码至少 10 位，初始化命令会交互输入，不会提供公开默认密码。`seed-menu` 可选，只添加四道示例菜，不添加用户或饭票。
+
+管理员进入“家庭成员 → 邀请家人”，发送一次性邀请链接；成员加入后余额为 0，管理员在“调整饭票”发放积分。邀请有效期 7 天。
+
+应用默认仅监听本机。家人的手机无法通过手机上的 `127.0.0.1` 访问你的电脑；正式共享需要部署服务器并配置域名和 HTTPS。
+
+## 测试
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+.venv/bin/python -m playwright install chromium
+.venv/bin/python scripts/browser_test.py
+```
+
+如果电脑已有 Google Chrome，可以跳过浏览器下载：
+
+```bash
+BROWSER_CHANNEL=chrome .venv/bin/python scripts/browser_test.py
+```
+
+浏览器测试使用临时数据库和临时账号，不修改实际家庭数据。它验证邀请加入、图片上传、发票、手机下单、厨房接单完成、取消退款和流水，并将页面截图保存到 `artifacts/`。
+
+## 技术与文件
+
+- 后端：Flask，SQLite WAL，事务中校验余额、库存与订单状态。
+- 前端：原生 HTML/CSS/JavaScript，手机自适应，无前端构建步骤或第三方 CDN。
+- 认证：框架 PBKDF2 密码哈希、带签名的 HttpOnly 会话 Cookie、CSRF 校验。
+- 数据：默认 `data/kitchen.sqlite3` 和 `data/uploads/`，不提交到 Git。
+- 积分调整和创建订单使用操作标识防重；取消退票使用事务和状态校验防重。
+- `requirements.txt` 固定直接运行依赖；`requirements.lock.txt` 记录本地测试环境的完整依赖版本。
+
+详见 [需求说明](docs/需求说明.md)、[部署与备份](docs/部署与备份.md) 和 [测试记录](docs/测试记录.md)。
+
+## 当前边界
+
+尚未部署到实际服务器。新订单每 10 秒轮询；声音需要主动点击开启，页面关闭、手机锁屏或浏览器后台时不保证提醒。第一版不包含密码找回、账号禁用、部分退款、多家庭、预约用餐及自动家务任务。当前菜单按可售份数手动维护，不按日期自动重置。

@@ -1,0 +1,215 @@
+import io
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from PIL import Image
+from werkzeug.security import generate_password_hash
+
+from app import create_app
+
+
+@pytest.fixture
+def app(tmp_path):
+    app = create_app({'TESTING': True, 'DATA_DIR': str(tmp_path), 'DATABASE': str(tmp_path / 'test.sqlite3')})
+    with sqlite3.connect(app.config['DATABASE']) as db:
+        for name, role in [('chef', 'admin'), ('alice', 'member'), ('bob', 'member')]:
+            db.execute('INSERT INTO users(username,nickname,password,role) VALUES(?,?,?,?)', (name, name, generate_password_hash('family-test-pass', method='pbkdf2:sha256:1000000'), role))
+    return app
+
+
+def login(app, name='chef'):
+    c = app.test_client()
+    token = c.get('/api/session').json['csrf']
+    assert c.post('/api/login', json={'username': name, 'password': 'family-test-pass'}, headers={'X-CSRF-Token': token}).status_code == 200
+    return c
+
+
+def post(c, path, data):
+    return c.post('/api' + path, json=data, headers={'X-CSRF-Token': c.get('/api/session').json['csrf']})
+
+
+def setup(app, stock=3):
+    chef, member = login(app), login(app, 'alice')
+    assert post(chef, '/admin/points', {'user_id': 2, 'delta': 100, 'reason': '每周饭票', 'request_key': 'grant'}).status_code == 200
+    d = {'name': '番茄炒蛋', 'description': '好吃', 'price': 20, 'stock': stock, 'active': 1, 'emoji': '🍅'}
+    did = post(chef, '/admin/dishes', d).json['id']
+    return chef, member, did, d
+
+
+def buy(c, did, key='order', price=20, qty=1):
+    return post(c, '/orders', {'request_key': key, 'items': [{'id': did, 'price': price, 'quantity': qty}], 'note': '少盐'})
+
+
+def balance(c):
+    return c.get('/api/session').json['user']['balance']
+
+
+def test_invite_login_and_permissions(app):
+    chef = login(app)
+    token = post(chef, '/admin/invites', {}).json['token']
+    c = app.test_client()
+    payload = {'username': 'new', 'nickname': '家人', 'password': 'new-family-pass', 'token': token, 'role': 'admin'}
+    assert post(c, '/join', payload).status_code == 200
+    assert c.get('/api/session').json['user']['role'] == 'member'
+    assert balance(c) == 0
+    assert post(app.test_client(), '/join', {**payload, 'username': 'another'}).status_code == 400
+    assert post(c, '/admin/points', {}).status_code == 403
+    assert c.get('/api/admin/members').status_code == 403
+    assert c.get('/api/ledger?user_id=1').status_code == 403
+    assert c.post('/api/logout', json={}).status_code == 403
+    assert post(c, '/logout', {}).status_code == 200
+    assert c.get('/api/orders').status_code == 401
+
+
+def test_order_idempotency_snapshots_cancel(app):
+    chef, c, did, dish = setup(app)
+    first = buy(c, did)
+    assert first.status_code == 200
+    assert buy(c, did).json == first.json
+    assert balance(c) == 80
+    assert c.get('/api/dishes').json[0]['stock'] == 2
+    assert len(c.get('/api/ledger').json) == 2
+    assert post(chef, '/admin/dishes', {**dish, 'id': did, 'price': 35, 'name': '新名字', 'stock': 2, 'active': 0}).status_code == 200
+    order = c.get('/api/orders').json[0]
+    assert order['items'][0]['name'] == '番茄炒蛋'
+    assert order['items'][0]['price'] == 20
+    assert post(c, f'/orders/{order["id"]}/status', {'status': 'cancelled'}).status_code == 200
+    assert post(c, f'/orders/{order["id"]}/status', {'status': 'cancelled'}).status_code == 200
+    assert balance(c) == 100
+    assert chef.get('/api/dishes?all=1').json[0]['stock'] == 3
+    assert len(c.get('/api/ledger').json) == 3
+
+
+def test_failure_rollbacks(app):
+    chef, c, did, _ = setup(app)
+    assert buy(c, did, price=21).status_code == 409
+    assert buy(c, did, qty=4).status_code == 409
+    assert buy(c, did, qty=3).status_code == 200
+    assert buy(c, did, key='sold-out').status_code == 409
+    assert balance(c) == 40
+    assert len(c.get('/api/orders').json) == 1
+    assert post(chef, '/admin/dishes', {'name': '贵菜', 'price': 99, 'stock': 4, 'active': 1}).status_code == 200
+    other = chef.get('/api/dishes').json[0]['id']
+    assert buy(c, other, key='poor', price=99).status_code == 400
+    assert balance(c) == 40
+    assert len(c.get('/api/orders').json) == 1
+    assert chef.get('/api/dishes').json[0]['stock'] == 4
+
+
+def test_state_machine_and_privacy(app):
+    chef, c, did, _ = setup(app)
+    bob = login(app, 'bob')
+    oid = buy(c, did).json['id']
+    path = f'/orders/{oid}/status'
+    assert bob.get('/api/orders?all=1').json == []
+    assert post(bob, path, {'status': 'cancelled'}).status_code == 404
+    assert post(c, path, {'status': 'accepted'}).status_code == 403
+    assert post(chef, path, {'status': 'completed'}).status_code == 409
+    assert post(chef, path, {'status': 'accepted'}).status_code == 200
+    assert post(c, path, {'status': 'cancelled'}).status_code == 403
+    assert post(chef, path, {'status': 'cooking'}).status_code == 200
+    assert post(chef, path, {'status': 'cancelled'}).status_code == 400
+    assert post(chef, path, {'status': 'cancelled', 'reason': '临时休息'}).status_code == 200
+    assert balance(c) == 100
+    assert chef.get('/api/dishes').json[0]['stock'] == 2
+
+
+def test_complete_and_reject(app):
+    chef, c, did, _ = setup(app)
+    oid = buy(c, did).json['id']
+    for status in ['accepted', 'cooking', 'completed']:
+        assert post(chef, f'/orders/{oid}/status', {'status': status}).status_code == 200
+    assert post(chef, f'/orders/{oid}/status', {'status': 'cancelled', 'reason': 'no'}).status_code == 409
+    assert balance(c) == 80
+    oid2 = buy(c, did, key='second').json['id']
+    for _ in range(2):
+        assert post(chef, f'/orders/{oid2}/status', {'status': 'rejected', 'reason': '食材不足'}).status_code == 200
+    assert balance(c) == 80
+    assert chef.get('/api/dishes').json[0]['stock'] == 2
+
+
+def test_adjustments_validation_and_idempotency(app):
+    chef, c, _, _ = setup(app)
+    payload = {'user_id': 2, 'delta': 30, 'reason': '洗碗奖励', 'request_key': 'reward'}
+    for _ in range(2):
+        assert post(chef, '/admin/points', payload).status_code == 200
+    assert balance(c) == 130
+    assert post(chef, '/admin/points', {**payload, 'delta': 40}).status_code == 409
+    assert post(chef, '/admin/points', {**payload, 'delta': -131, 'request_key': 'negative'}).status_code == 400
+    assert post(chef, '/admin/points', {**payload, 'delta': True, 'request_key': 'bool'}).status_code == 400
+    assert balance(c) == 130
+    assert len(c.get('/api/ledger').json) == 2
+
+
+def test_concurrent_last_portion(app):
+    chef, _, did, _ = setup(app, stock=1)
+    assert post(chef, '/admin/points', {'user_id': 3, 'delta': 100, 'reason': '饭票', 'request_key': 'bob'}).status_code == 200
+    clients = [login(app, 'alice'), login(app, 'bob')]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda c: buy(c, did).status_code, clients))
+    assert sorted(results) == [200, 409]
+    assert sum(balance(c) for c in clients) == 180
+    assert chef.get('/api/dishes').json[0]['stock'] == 0
+    assert len(chef.get('/api/orders?all=1').json) == 1
+
+
+def test_concurrent_identical_request(app):
+    _, _, did, _ = setup(app)
+    clients = [login(app, 'alice'), login(app, 'alice')]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda c: buy(c, did).json, clients))
+    assert results[0] == results[1]
+    assert balance(clients[0]) == 80
+    assert len(clients[0].get('/api/orders').json) == 1
+
+
+def test_images_and_security_headers(app):
+    chef = login(app)
+    headers = {'X-CSRF-Token': chef.get('/api/session').json['csrf']}
+    assert chef.post('/api/admin/upload', data={'file': (io.BytesIO(b'<script>bad</script>'), 'x.jpg')}, headers=headers).status_code == 400
+    data = io.BytesIO()
+    Image.new('RGB', (32, 32), 'red').save(data, 'PNG')
+    data.seek(0)
+    response = chef.post('/api/admin/upload', data={'file': (data, '../../photo.png')}, headers=headers)
+    assert response.status_code == 200
+    image = chef.get(response.json['url'])
+    assert image.status_code == 200 and image.content_type == 'image/jpeg'
+    assert app.test_client().get(response.json['url']).status_code == 401
+    assert "frame-ancestors 'none'" in chef.get('/').headers['Content-Security-Policy']
+    assert chef.get('/api/session').headers['Cache-Control'] == 'no-store'
+
+
+def test_login_rate_limit_and_expired_invite(app):
+    c = app.test_client()
+    for _ in range(10):
+        assert post(c, '/login', {'username': 'alice', 'password': 'wrong'}).status_code == 401
+    assert post(c, '/login', {'username': 'alice', 'password': 'family-test-pass'}).status_code == 429
+    with sqlite3.connect(app.config['DATABASE']) as db:
+        db.execute("INSERT INTO invites VALUES('expired',0,0)")
+    assert post(c, '/join', {'username': 'x', 'nickname': 'X', 'password': 'long-password', 'token': 'expired'}).status_code == 400
+
+
+def test_cli(app):
+    runner = app.test_cli_runner()
+    assert runner.invoke(args=['create-admin', '--username', 'admin2', '--nickname', '厨师', '--password', 'long-test-password']).exit_code == 0
+    assert runner.invoke(args=['seed-menu']).exit_code == 0
+    assert runner.invoke(args=['seed-menu']).exit_code != 0
+
+
+def test_backup_restore(app, tmp_path):
+    from scripts.backup import backup
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'uploads').mkdir()
+    (source / 'uploads' / 'example.jpg').write_bytes(b'image-content')
+    with sqlite3.connect(app.config['DATABASE']) as src, sqlite3.connect(source / 'kitchen.sqlite3') as dest:
+        src.backup(dest)
+    target = backup(source, tmp_path / 'snapshot')
+    assert (target / 'uploads' / 'example.jpg').read_bytes() == b'image-content'
+    restored = create_app({'TESTING': True, 'DATA_DIR': str(target), 'DATABASE': str(target / 'kitchen.sqlite3')})
+    assert login(restored, 'alice').get('/api/session').json['user']['nickname'] == 'alice'
+    with pytest.raises(FileExistsError):
+        backup(source, target)
+    with pytest.raises(ValueError):
+        backup(source, source / 'nested')
